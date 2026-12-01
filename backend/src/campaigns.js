@@ -1,16 +1,3 @@
-// Campaign lifecycle and the Gmail sending worker.
-//
-// Campaign status:   draft → sending ⇄ paused → completed | cancelled
-// Recipient status:  queued → sending → sent | failed      (or skipped, never attempted)
-//
-// Duplicate-send protection:
-//   1. draft → sending is a compare-and-set; a second launch request gets 409.
-//   2. Only one worker loop per campaign runs in this process.
-//   3. A recipient is attempted only from "queued"; "sent" is never retried.
-//   4. A recipient left in "sending" by a crash/restart is marked failed with an explicit
-//      "outcome unknown" reason and is NOT retried automatically.
-//   5. The same email address appears once per campaign; customers who already received a
-//      message with the identical subject template from another campaign are skipped.
 import * as store from "./store.js";
 import * as gmail from "./gmail.js";
 import { HttpError, badRequest, cleanString, conflict, isValidEmail, notFound } from "./http.js";
