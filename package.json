@@ -1,7 +1,8 @@
 {
-  "name": "recalliq-customer-reengagement-agent",
+  "name": "recalliq",
   "private": true,
   "scripts": {
-    "start": "npx --yes serve ."
+    "start": "node frontend-server.js",
+    "test": "npm --prefix backend test"
   }
 }
