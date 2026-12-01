@@ -1,4 +1,3 @@
-// Authentication: scrypt password hashing, opaque bearer-token sessions stored hashed server-side.
 import crypto from "node:crypto";
 import { promisify } from "node:util";
 import * as store from "./store.js";
