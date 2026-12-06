@@ -1,950 +1,961 @@
-const campaignStorageKey = "recalliq.campaigns.v3";
-const customerStorageKey = "recalliq.customers.v1";
+// RecallIQ dashboard application. Every number on screen comes from the backend API.
+(function () {
+  const { api, session, esc, inr, num, date, dateTime, toast, withBusy } = window.RIQ;
+  if (!session.get()?.token) { location.replace("login.html"); return; }
 
-const fallbackSegments = {
-  sleeping: {
-    title: "Sleeping loyalists",
-    channel: "WhatsApp",
-    reason:
-      "These customers used to buy every month but have missed two cycles. A low-friction WhatsApp reminder with loyalty points is likely to recover intent fastest.",
-    audience: "684 customers",
-    audienceCount: 684,
-    value: "Rs. 3.1L predicted recovery",
-    action: "Send loyalty win-back offer",
-    urgency: "Launch before Friday evening",
-    campaign: "Loyalty Wake-Up",
-    message:
-      "We saved your loyalty perks. Come back this week and get 15% off your next order.",
-    opens: "61%",
-    conversions: "9.8%",
-    cost: "Rs. 38K",
-    customers: [],
-  },
-  cart: {
-    title: "Cart abandoners",
-    channel: "Email",
-    reason:
-      "Cart value is high and intent is still fresh. Email can show the saved items, while SMS is held back for customers who ignore the first reminder.",
-    audience: "1,142 customers",
-    audienceCount: 1142,
-    value: "Rs. 4.6L predicted recovery",
-    action: "Send saved-cart reminder",
-    urgency: "Launch within 3 hours",
-    campaign: "Cart Rescue",
-    message:
-      "Your picks are still waiting. Complete your order today and unlock free delivery.",
-    opens: "48%",
-    conversions: "7.4%",
-    cost: "Rs. 22K",
-    customers: [],
-  },
-  birthday: {
-    title: "Birthday window",
-    channel: "Email + WhatsApp",
-    reason:
-      "The date gives the message natural relevance. A personalized email with a WhatsApp follow-up balances delight, cost, and conversion probability.",
-    audience: "312 customers",
-    audienceCount: 312,
-    value: "Rs. 1.2L predicted recovery",
-    action: "Send birthday reward journey",
-    urgency: "Launch tomorrow morning",
-    campaign: "Birthday Spark",
-    message:
-      "Your birthday reward is ready. Celebrate with a special offer picked for you.",
-    opens: "66%",
-    conversions: "11.3%",
-    cost: "Rs. 14K",
-    customers: [],
-  },
-  vip: {
-    title: "VIP churn watch",
-    channel: "WhatsApp + Human handoff",
-    reason:
-      "Premium buyers are showing declining frequency, so the safest route is a concierge-style WhatsApp message with a higher-value offer and human handoff.",
-    audience: "280 customers",
-    audienceCount: 280,
-    value: "Rs. 5.8L predicted recovery",
-    action: "Send VIP concierge offer",
-    urgency: "Launch after manager approval",
-    campaign: "VIP Save Desk",
-    message:
-      "We noticed you have been away. Your private preview and premium reward are ready.",
-    opens: "72%",
-    conversions: "13.1%",
-    cost: "Rs. 64K",
-    customers: [],
-  },
-};
+  const $ = (sel, root = document) => root.querySelector(sel);
+  const $$ = (sel, root = document) => [...root.querySelectorAll(sel)];
+  const view = $("#view");
+  const state = {
+    user: session.get().user,
+    gmail: null,
+    ml: null,
+    health: null,
+    customersQuery: { page: 1, limit: 25, sort: "createdAt", order: "desc", search: "", consent: "", status: "", risk: "", channel: "" },
+    selectedCustomers: new Set(),
+    segmentKey: null,
+    placeholders: {},
+    poll: null,
+  };
+  const CHANNELS = ["Email", "SMS", "WhatsApp", "App Push", "Phone"];
+  const STATUS_LABEL = { draft: "Draft", sending: "Sending", paused: "Paused", completed: "Completed", cancelled: "Cancelled", queued: "Queued", sent: "Sent", failed: "Failed", skipped: "Skipped", active: "Active", cooling: "Cooling", at_risk: "At risk", unknown: "No order date" };
+  const badge = (status, label) => `<span class="badge ${esc(status)}">${esc(label || STATUS_LABEL[status] || status)}</span>`;
+  const riskBadge = (risk) => (risk ? `${badge(risk.level.toLowerCase(), `${risk.level} · ${Math.round(risk.probability * 100)}%`)}${risk.stale ? ' <span class="chip" title="Customer data changed since scoring">stale</span>' : ""}` : badge("unscored", "Not scored"));
+  const errorBox = (error) => `<div class="notice error">${esc(error.message || error)}</div>`;
 
-const sampleCsv = `name,email,phone,lastOrderDate,totalSpent,orderCount,cartValue,birthday,preferredChannel,consent
-Aarav Mehta,aarav@example.com,+919900000001,2026-03-01,18400,8,0,1998-06-20,WhatsApp,true
-Mira Shah,mira@example.com,+919900000002,2026-06-04,6200,3,2600,1999-11-12,Email,true
-Kabir Rao,kabir@example.com,+919900000003,2026-02-18,58200,19,0,1995-07-02,WhatsApp,true
-Naina Kapoor,naina@example.com,+919900000004,2026-05-21,9200,4,1800,2000-06-18,SMS,true
-Dev Iyer,dev@example.com,+919900000005,2026-04-08,21600,7,0,1997-09-05,Email,false
-Isha Menon,isha@example.com,+919900000006,2026-06-10,12800,5,3400,1998-06-17,WhatsApp,true
-Rohan Das,rohan@example.com,+919900000007,2026-01-12,74400,22,0,1994-12-01,WhatsApp,true
-Tara Singh,tara@example.com,+919900000008,2026-05-30,4800,2,0,2001-06-16,Email,true`;
-
-let campaigns = [];
-let customers = [];
-let segmentData = { ...fallbackSegments };
-let lifecycleEvents = [
-  {
-    id: "life-1",
-    customer: "Aarav",
-    channel: "WhatsApp",
-    campaign: "Loyalty Wake-Up",
-    status: "Sent",
-    timestamp: "Today 10:02 AM",
-  },
-  {
-    id: "life-2",
-    customer: "Priya",
-    channel: "Email",
-    campaign: "VIP Recovery",
-    status: "Delivered",
-    timestamp: "Today 10:05 AM",
-  },
-  {
-    id: "life-3",
-    customer: "Rahul",
-    channel: "SMS",
-    campaign: "Cart Reminder",
-    status: "Opened",
-    timestamp: "Today 10:11 AM",
-  },
-  {
-    id: "life-4",
-    customer: "Neha",
-    channel: "WhatsApp",
-    campaign: "Loyalty Wake-Up",
-    status: "Clicked",
-    timestamp: "Today 10:18 AM",
-  },
-  {
-    id: "life-5",
-    customer: "Riya",
-    channel: "Email",
-    campaign: "VIP Recovery",
-    status: "Purchased",
-    timestamp: "Today 10:26 AM",
-  },
-];
-let lifecycleMetrics = {
-  Sent: 248,
-  Delivered: 231,
-  Opened: 187,
-  Read: 156,
-  Clicked: 96,
-  Purchased: 31,
-};
-
-const fields = {
-  title: document.querySelector("#segmentTitle"),
-  reason: document.querySelector("#agentReason"),
-  audience: document.querySelector("#audienceSize"),
-  value: document.querySelector("#audienceValue"),
-  action: document.querySelector("#nextAction"),
-  urgency: document.querySelector("#urgency"),
-  campaign: document.querySelector("#campaignName"),
-  message: document.querySelector("#messageText"),
-  opens: document.querySelector("#expectedOpens"),
-  conversions: document.querySelector("#expectedConversions"),
-  cost: document.querySelector("#offerCost"),
-  budget: document.querySelector("#budgetValue"),
-  compactAudienceTitle: document.querySelector("#compactAudienceTitle"),
-  compactAudience: document.querySelector("#compactAudience"),
-  compactChannel: document.querySelector("#compactChannel"),
-  compactRecovery: document.querySelector("#compactRecovery"),
-  modalAudienceCount: document.querySelector("#modalAudienceCount"),
-  modalChannel: document.querySelector("#modalChannel"),
-  forecastRecovery: document.querySelector("#forecastRecovery"),
-  forecastConversions: document.querySelector("#forecastConversions"),
-  forecastLift: document.querySelector("#forecastLift"),
-  forecastAudienceSize: document.querySelector("#forecastAudienceSize"),
-  forecastConfidence: document.querySelector("#forecastConfidence"),
-  confidenceValue: document.querySelector("#confidenceValue"),
-  confidenceFill: document.querySelector("#confidenceFill"),
-  reasoningSummary: document.querySelector("#reasoningSummary"),
-  draftStatus: document.querySelector("#draftStatus"),
-};
-
-function readJson(key, fallback) {
-  try {
-    return JSON.parse(localStorage.getItem(key) || JSON.stringify(fallback));
-  } catch {
-    return fallback;
+  // ================================================================ modal + confirm
+  const modal = $("#modal");
+  function openModal({ title, body, foot = "", wide = false }) {
+    $("#modalTitle").textContent = title;
+    $("#modalBody").innerHTML = body;
+    $("#modalFoot").innerHTML = foot;
+    $("#modalFoot").hidden = !foot;
+    modal.classList.toggle("wide", wide);
+    if (!modal.open) modal.showModal();
+    return modal;
   }
-}
-
-function writeJson(key, value) {
-  localStorage.setItem(key, JSON.stringify(value));
-}
-
-function saveCustomers() {
-  writeJson(customerStorageKey, customers);
-}
-
-function saveCampaigns() {
-  writeJson(campaignStorageKey, campaigns);
-}
-
-function newId() {
-  return crypto.randomUUID?.() || String(Date.now() + Math.random());
-}
-
-function launchCampaignLocally(payload) {
-  const audienceIds = new Set(payload.audienceIds || []);
-  const audience = customers.filter((customer) => audienceIds.has(customer.id) && customer.consent);
-  const campaign = {
-    id: newId(),
-    name: payload.name || "Untitled campaign",
-    segment: payload.segment || "Custom audience",
-    channel: payload.channel || "AI recommended",
-    message: payload.message || "",
-    sendWindow: payload.sendWindow || "Now",
-    budget: payload.budget || "Not set",
-    audienceCount: audience.length,
-    conversionRate: Number(payload.conversionRate) || 0.08,
-    progress: 8,
-    delivered: Math.round(audience.length * 0.08),
-    conversions: 0,
-    senderMode: "simulation",
-    providerStatus: "simulated",
-    createdAt: new Date().toISOString(),
-  };
-
-  campaigns.unshift(campaign);
-  campaigns = campaigns.slice(0, 25);
-  saveCampaigns();
-
-  return {
-    campaign,
-    sendResult: {
-      status: "simulated",
-      message: `${audience.length} recipients queued locally in simulation mode.`,
-    },
-  };
-}
-
-function tickCampaignsLocally() {
-  campaigns = campaigns.map((campaign) => {
-    if (campaign.progress >= 100) return campaign;
-    const progress = Math.min(100, campaign.progress + Math.ceil(Math.random() * 16));
-    const delivered = Math.min(
-      campaign.audienceCount,
-      Math.round((campaign.audienceCount * progress) / 100),
-    );
-    return {
-      ...campaign,
-      progress,
-      delivered,
-      conversions: Math.round(delivered * campaign.conversionRate),
-    };
+  function closeModal() { if (modal.open) modal.close(); }
+  modal.addEventListener("click", (e) => { if (e.target === modal || e.target.closest("[data-close]")) closeModal(); });
+  modal.addEventListener("close", () => {
+    stopPoll();
+    $("#modalBody").innerHTML = "";
+    if (route().name === "campaigns") renderCampaignsList();
   });
-  saveCampaigns();
-}
 
-function rupees(value) {
-  const number = Number(value) || 0;
-  if (number >= 100000) return `Rs. ${(number / 100000).toFixed(1)}L`;
-  if (number >= 1000) return `Rs. ${Math.round(number / 1000)}K`;
-  return `Rs. ${number}`;
-}
-
-function daysSince(dateString) {
-  if (!dateString) return 999;
-  const ms = Date.now() - new Date(dateString).getTime();
-  return Math.max(0, Math.floor(ms / 86400000));
-}
-
-function isBirthdaySoon(dateString) {
-  if (!dateString) return false;
-  const today = new Date();
-  const birthday = new Date(dateString);
-  const thisYear = new Date(today.getFullYear(), birthday.getMonth(), birthday.getDate());
-  const diff = Math.floor((thisYear - today) / 86400000);
-  return diff >= 0 && diff <= 14;
-}
-
-function normalizeCustomer(raw) {
-  return {
-    id: raw.id || crypto.randomUUID?.() || String(Date.now() + Math.random()),
-    name: raw.name?.trim() || "Unnamed customer",
-    email: raw.email?.trim() || "",
-    phone: raw.phone?.trim() || "",
-    lastOrderDate: raw.lastOrderDate || "",
-    totalSpent: Number(raw.totalSpent) || 0,
-    orderCount: Number(raw.orderCount) || 0,
-    cartValue: Number(raw.cartValue) || 0,
-    birthday: raw.birthday || "",
-    preferredChannel: raw.preferredChannel || "WhatsApp",
-    consent: raw.consent === true || String(raw.consent).toLowerCase() === "true",
-  };
-}
-
-function parseCsv(text) {
-  const lines = text
-    .trim()
-    .split(/\r?\n/)
-    .map((line) => line.trim())
-    .filter(Boolean);
-  if (lines.length < 2) return [];
-
-  const headers = splitCsvLine(lines[0]).map((header) => header.trim());
-  return lines.slice(1).map((line) => {
-    const values = splitCsvLine(line);
-    const row = {};
-    headers.forEach((header, index) => {
-      row[header] = values[index] || "";
+  function confirmDialog({ title, message, confirmLabel = "Confirm", danger = false }) {
+    const dlg = $("#confirm");
+    $("#confirmTitle").textContent = title;
+    $("#confirmBody").innerHTML = message;
+    const ok = $("#confirmOk");
+    ok.textContent = confirmLabel;
+    ok.className = `btn ${danger ? "btn-danger" : "btn-dark"}`;
+    dlg.showModal();
+    ok.focus();
+    return new Promise((resolve) => {
+      const done = (value) => { dlg.close(); ok.onclick = null; $("#confirmCancel").onclick = null; resolve(value); };
+      ok.onclick = () => done(true);
+      $("#confirmCancel").onclick = () => done(false);
+      dlg.oncancel = () => done(false);
     });
-    return normalizeCustomer(row);
+  }
+
+  function stopPoll() { if (state.poll) { clearInterval(state.poll); state.poll = null; } }
+
+  // ================================================================ shell
+  $("#userName").textContent = state.user?.name || "";
+  $("#userEmail").textContent = state.user?.email || "";
+  $("#logoutBtn").addEventListener("click", async () => {
+    try { await api.post("/auth/logout"); } catch { /* session may already be gone */ }
+    session.clear();
+    location.replace("login.html?loggedout=1");
   });
-}
+  const sidebar = $("#sidebar");
+  $("#menuBtn").addEventListener("click", () => { const open = sidebar.classList.toggle("open"); $("#menuBtn").setAttribute("aria-expanded", String(open)); });
 
-function splitCsvLine(line) {
-  const values = [];
-  let current = "";
-  let quoted = false;
+  async function refreshStatus() {
+    const set = (id, ok, label) => { const el = $(id); el.classList.toggle("ok", ok === true); el.classList.toggle("bad", ok === false); el.textContent = label; };
+    const [health, gmail, ml] = await Promise.allSettled([api.get("/health"), api.get("/gmail/status"), api.get("/health/ml")]);
+    state.health = health.value || null;
+    state.gmail = gmail.value || null;
+    state.ml = ml.value || null;
+    set("#dotBackend", health.status === "fulfilled", health.status === "fulfilled" ? `Backend · ${health.value.storage}` : "Backend offline");
+    set("#dotGmail", state.gmail ? state.gmail.connected : false, state.gmail?.connected ? `Gmail · ${state.gmail.email || "connected"}` : state.gmail?.needsReconnect ? "Gmail · reconnect" : "Gmail · not connected");
+    set("#dotMl", state.ml ? state.ml.reachable : false, state.ml?.reachable ? `ML · ${state.ml.provenance}` : "ML offline");
+  }
 
-  for (const char of line) {
-    if (char === '"') {
-      quoted = !quoted;
-    } else if (char === "," && !quoted) {
-      values.push(current.trim());
-      current = "";
-    } else {
-      current += char;
+  // ================================================================ router
+  const routes = { dashboard: renderDashboard, customers: renderCustomers, segments: renderSegments, campaigns: renderCampaigns, risk: renderRisk, settings: renderSettings };
+  function route() {
+    const [name, query] = location.hash.slice(1).split("?");
+    return { name: routes[name] ? name : "dashboard", params: new URLSearchParams(query || "") };
+  }
+  async function render() {
+    stopPoll();
+    sidebar.classList.remove("open");
+    const { name, params } = route();
+    $$(".nav a").forEach((a) => (a.dataset.view === name ? a.setAttribute("aria-current", "page") : a.removeAttribute("aria-current")));
+    view.innerHTML = '<div class="loading"><span class="spinner"></span> Loading…</div>';
+    try {
+      await routes[name](params);
+    } catch (error) {
+      view.innerHTML = `<div class="page-head"><h1>Something went wrong</h1></div>${errorBox(error)}<p><button class="btn" onclick="location.reload()">Retry</button></p>`;
+    }
+    view.focus({ preventScroll: true });
+  }
+  window.addEventListener("hashchange", render);
+
+  // ================================================================ dashboard
+  async function renderDashboard() {
+    const a = await api.get("/analytics");
+    const r = a.campaigns.recipients;
+    const attempted = r.sent + r.failed;
+    const maxBucket = Math.max(1, ...a.recency.map((b) => b.customers));
+    const onboarding = [];
+    if (!a.customers.total) onboarding.push(`<li><a href="#customers">Add or import customers</a> to unlock segments and risk scoring.</li>`);
+    if (!state.gmail?.connected) onboarding.push(`<li><a href="#settings">Connect Gmail</a> and send a test email before launching campaigns.</li>`);
+    if (a.customers.total && !a.risk.scored) onboarding.push(`<li><a href="#risk">Score churn risk</a> for your customers with the ML service.</li>`);
+
+    view.innerHTML = `
+      <div class="page-head">
+        <div><p class="eyebrow">Overview</p><h1>Dashboard</h1><p>Live figures from your customer and campaign records. Updated ${esc(dateTime(a.generatedAt))}.</p></div>
+        <div class="actions"><a class="btn" href="#segments">View recommendations</a><a class="btn btn-primary" href="#campaigns?new=1">New campaign</a></div>
+      </div>
+      ${onboarding.length ? `<div class="notice warn"><strong>Getting started</strong><ul class="clean">${onboarding.join("")}</ul></div><br>` : ""}
+      <div class="kpis">
+        <div class="kpi accent"><span>Total customers</span><strong>${num(a.customers.total)}</strong><small>${num(a.customers.emailable)} emailable (consent + valid address)</small></div>
+        <div class="kpi"><span>Active</span><strong>${num(a.customers.active)}</strong><small>${esc(a.customers.definitions.active)}</small></div>
+        <div class="kpi"><span>At risk</span><strong>${num(a.customers.atRisk)}</strong><small>${esc(a.customers.definitions.atRisk)}</small></div>
+        <div class="kpi"><span>High churn risk (model)</span><strong>${num(a.risk.high)}</strong><small>${a.risk.scored ? `of ${num(a.risk.scored)} scored` : "no customers scored yet"}${a.risk.stale ? ` · ${a.risk.stale} stale` : ""}</small></div>
+        <div class="kpi"><span>Campaigns</span><strong>${num(a.campaigns.total)}</strong><small>${Object.entries(a.campaigns.byStatus).map(([k, v]) => `${v} ${STATUS_LABEL[k] || k}`).join(" · ") || "none yet"}</small></div>
+        <div class="kpi"><span>Emails sent</span><strong>${num(r.sent)}</strong><small>accepted by Gmail API</small></div>
+        <div class="kpi"><span>Failed</span><strong>${num(r.failed)}</strong><small>${attempted ? `${Math.round((r.failed / attempted) * 100)}% of attempts` : "no attempts yet"}</small></div>
+        <div class="kpi"><span>Skipped</span><strong>${num(r.skipped)}</strong><small>not eligible (consent, email, duplicates)</small></div>
+      </div>
+
+      <div class="grid grid-2">
+        <section class="card">
+          <div class="card-head"><div><h2>Customers by days since last order</h2><p class="muted small" style="margin:0">Retention view: how recently each customer bought.</p></div></div>
+          ${a.customers.total ? `<div class="bars" role="list">
+            ${a.recency.map((b) => `<div class="bar-row" role="listitem" title="${esc(b.label)}: ${b.customers} customers, lifetime spend ${esc(inr(b.lifetimeSpend))}">
+              <span>${esc(b.label)}</span>
+              <div class="bar-track"><div class="bar-fill" style="width:${(b.customers / maxBucket) * 100}%"></div></div>
+              <span class="num">${num(b.customers)}</span></div>`).join("")}
+          </div>
+          ${a.customers.unknownRecency ? `<p class="muted small" style="margin:10px 0 0">${a.customers.unknownRecency} customer(s) have no last order date.</p>` : ""}` : `<div class="empty"><strong>No customers yet</strong>Import customers to see retention insights.<br><a class="btn" href="#customers">Go to customers</a></div>`}
+        </section>
+
+        <section class="card">
+          <div class="card-head"><div><h2>Recipient outcomes</h2><p class="muted small" style="margin:0">Across all launched campaigns.</p></div></div>
+          ${r.sent + r.failed + r.skipped + r.queued ? `
+            <div class="progress" role="img" aria-label="Sent ${r.sent}, failed ${r.failed}, queued ${r.queued}, skipped ${r.skipped}">
+              ${["sent", "failed", "queued", "skipped"].map((k) => (r[k] ? `<span class="${k}" style="flex:${r[k]}" title="${STATUS_LABEL[k]}: ${r[k]}"></span>` : "")).join("")}
+            </div>
+            <div class="legend">${["sent", "failed", "queued", "skipped"].map((k) => `<span><i style="background:var(--st-${k})"></i>${STATUS_LABEL[k]} <strong>${num(r[k])}</strong></span>`).join("")}</div>
+          ` : `<div class="empty"><strong>No campaigns launched yet</strong>Results appear here once a campaign is sent.</div>`}
+          <div class="notice" style="margin-top:14px">${esc(a.campaigns.opensClicksNote)}</div>
+        </section>
+      </div>
+      <br>
+      <div class="grid grid-3">
+        <div class="kpi"><span>Lifetime spend (all customers)</span><strong>${inr(a.revenue.lifetimeSpend)}</strong><small>sum of recorded totals</small></div>
+        <div class="kpi"><span>Value at risk (estimate)</span><strong>${inr(a.revenue.atRiskValueEstimate)}</strong><small>${esc(a.revenue.atRiskValueRule)}</small></div>
+        <div class="kpi"><span>Open cart value</span><strong>${inr(a.revenue.openCartValue)}</strong><small>${esc(a.revenue.recoveredNote)}</small></div>
+      </div>
+      <br>
+      <section class="card">
+        <div class="card-head"><h2>Recent campaign performance</h2><a class="btn btn-sm" href="#campaigns">All campaigns</a></div>
+        ${a.campaigns.recent.length ? `<div class="table-wrap"><table>
+          <thead><tr><th>Campaign</th><th>Status</th><th>Launched</th><th class="num">Sent</th><th class="num">Failed</th><th class="num">Skipped</th><th class="num">Queued</th></tr></thead>
+          <tbody>${a.campaigns.recent.map((c) => `<tr class="clickable" data-campaign="${esc(c.id)}"><td><strong>${esc(c.name)}</strong></td><td>${badge(c.status)}</td><td>${esc(dateTime(c.launchedAt))}</td>
+            <td class="num">${num(c.counts?.sent)}</td><td class="num">${num(c.counts?.failed)}</td><td class="num">${num(c.counts?.skipped)}</td><td class="num">${num(c.counts?.queued)}</td></tr>`).join("")}</tbody>
+        </table></div>` : `<div class="empty"><strong>No launched campaigns</strong>Create one from an AI recommendation.<br><a class="btn btn-primary" href="#segments">See recommendations</a></div>`}
+      </section>`;
+    $$("[data-campaign]", view).forEach((row) => row.addEventListener("click", () => openCampaign(row.dataset.campaign)));
+  }
+
+  // ================================================================ customers
+  async function renderCustomers(params) {
+    if (params.get("risk")) state.customersQuery.risk = params.get("risk");
+    view.innerHTML = `
+      <div class="page-head">
+        <div><p class="eyebrow">Data</p><h1>Customers</h1><p>Every record belongs to your account only. Email campaigns go only to customers with marketing consent and a valid address.</p></div>
+        <div class="actions">
+          <button class="btn" id="importBtn" type="button">Import CSV</button>
+          <button class="btn" id="exportBtn" type="button">Export CSV</button>
+          <button class="btn btn-primary" id="addBtn" type="button">Add customer</button>
+        </div>
+      </div>
+      <section class="card">
+        <div class="toolbar" role="search">
+          <label class="sr-only" for="cSearch">Search customers</label>
+          <input type="search" id="cSearch" placeholder="Search name, email, phone…" value="${esc(state.customersQuery.search)}" />
+          <select id="cConsent" aria-label="Filter by consent"><option value="">All consent</option><option value="yes">Consented</option><option value="no">No consent</option></select>
+          <select id="cStatus" aria-label="Filter by activity"><option value="">All activity</option><option value="active">Active (≤30d)</option><option value="cooling">Cooling (31–60d)</option><option value="at_risk">At risk (60d+)</option><option value="unknown">No order date</option></select>
+          <select id="cRisk" aria-label="Filter by churn risk"><option value="">All risk</option><option value="HIGH">High risk</option><option value="MEDIUM">Medium risk</option><option value="LOW">Low risk</option><option value="unscored">Not scored</option></select>
+          <select id="cChannel" aria-label="Filter by preferred channel"><option value="">All channels</option>${CHANNELS.map((c) => `<option>${c}</option>`).join("")}</select>
+          <button class="btn btn-danger btn-sm" id="bulkDelete" type="button" hidden>Delete selected</button>
+        </div>
+        <div id="customerTable"><div class="loading"><span class="spinner"></span></div></div>
+      </section>`;
+    const q = state.customersQuery;
+    $("#cConsent").value = q.consent; $("#cStatus").value = q.status; $("#cRisk").value = q.risk; $("#cChannel").value = q.channel;
+    let timer;
+    $("#cSearch").addEventListener("input", (e) => { clearTimeout(timer); timer = setTimeout(() => { q.search = e.target.value; q.page = 1; loadCustomerTable(); }, 250); });
+    [["#cConsent", "consent"], ["#cStatus", "status"], ["#cRisk", "risk"], ["#cChannel", "channel"]].forEach(([sel, key]) => $(sel).addEventListener("change", (e) => { q[key] = e.target.value; q.page = 1; loadCustomerTable(); }));
+    $("#addBtn").addEventListener("click", () => openCustomerForm());
+    $("#importBtn").addEventListener("click", openImport);
+    $("#exportBtn").addEventListener("click", (e) => withBusy(e.currentTarget, exportCsv, "Exporting…"));
+    $("#bulkDelete").addEventListener("click", bulkDelete);
+    await loadCustomerTable();
+  }
+
+  async function loadCustomerTable() {
+    const host = $("#customerTable");
+    if (!host) return;
+    const q = state.customersQuery;
+    const qs = new URLSearchParams(Object.entries(q).filter(([, v]) => v !== "" && v !== null)).toString();
+    let data;
+    try { data = await api.get(`/customers?${qs}`); } catch (error) { host.innerHTML = errorBox(error); return; }
+    state.selectedCustomers.clear();
+    updateBulk();
+    const filtered = q.search || q.consent || q.status || q.risk || q.channel;
+    if (!data.total) {
+      host.innerHTML = filtered
+        ? `<div class="empty"><strong>No customers match these filters</strong><button class="btn" id="clearFilters">Clear filters</button></div>`
+        : `<div class="empty"><strong>No customers yet</strong>Import a CSV or add your first customer.<br><button class="btn btn-primary" id="emptyImport">Import CSV</button></div>`;
+      $("#clearFilters")?.addEventListener("click", () => { Object.assign(q, { search: "", consent: "", status: "", risk: "", channel: "", page: 1 }); renderCustomers(new URLSearchParams()); });
+      $("#emptyImport")?.addEventListener("click", openImport);
+      return;
+    }
+    const sortTh = (key, label, cls = "") => `<th class="${cls}" aria-sort="${q.sort === key ? (q.order === "asc" ? "ascending" : "descending") : "none"}"><button data-sort="${key}">${label}${q.sort === key ? (q.order === "asc" ? " ▲" : " ▼") : ""}</button></th>`;
+    const pages = Math.max(1, Math.ceil(data.total / data.limit));
+    host.innerHTML = `
+      <div class="table-wrap"><table>
+        <thead><tr>
+          <th><input type="checkbox" id="selAll" aria-label="Select all on this page" /></th>
+          ${sortTh("name", "Customer")}${sortTh("lastOrderDate", "Last order")}${sortTh("orderCount", "Orders", "num")}${sortTh("totalSpent", "Spent", "num")}${sortTh("cartValue", "Cart", "num")}
+          ${sortTh("engagementScore", "Engagement", "num")}<th>Channel</th><th>Consent</th>${sortTh("risk", "Churn risk")}
+        </tr></thead>
+        <tbody>${data.items.map((c) => `
+          <tr class="clickable" data-id="${esc(c.id)}">
+            <td><input type="checkbox" class="sel" value="${esc(c.id)}" aria-label="Select ${esc(c.name)}" /></td>
+            <td><strong>${esc(c.name)}</strong><span class="sub">${c.email ? esc(c.email) : "<em>no email</em>"}${c.email && !c.emailValid ? " · invalid" : ""}</span></td>
+            <td>${esc(date(c.lastOrderDate))}<span class="sub">${c.daysSinceLastOrder === null ? "" : `${c.daysSinceLastOrder} days ago · `}${badge(c.status)}</span></td>
+            <td class="num">${num(c.orderCount)}</td><td class="num">${inr(c.totalSpent)}</td><td class="num">${c.cartValue ? inr(c.cartValue) : "—"}</td>
+            <td class="num">${c.engagementScore ?? "—"}</td><td>${esc(c.preferredChannel)}</td>
+            <td>${c.consent ? badge("yes", "Yes") : badge("no", "No")}</td><td>${riskBadge(c.risk)}</td>
+          </tr>`).join("")}
+        </tbody></table></div>
+      <div class="pager"><span>${num(data.total)} customer(s) · page ${data.page} of ${pages}</span>
+        <span class="actions"><button class="btn btn-sm" id="prevPage" ${data.page <= 1 ? "disabled" : ""}>Previous</button><button class="btn btn-sm" id="nextPage" ${data.page >= pages ? "disabled" : ""}>Next</button></span></div>`;
+    $$("[data-sort]", host).forEach((b) => b.addEventListener("click", () => {
+      q.order = q.sort === b.dataset.sort && q.order === "desc" ? "asc" : "desc";
+      q.sort = b.dataset.sort;
+      loadCustomerTable();
+    }));
+    $("#prevPage").addEventListener("click", () => { q.page -= 1; loadCustomerTable(); });
+    $("#nextPage").addEventListener("click", () => { q.page += 1; loadCustomerTable(); });
+    $$("tr[data-id]", host).forEach((row) => row.addEventListener("click", (e) => { if (!e.target.closest("input")) openCustomer(row.dataset.id); }));
+    $$(".sel", host).forEach((cb) => cb.addEventListener("change", () => { cb.checked ? state.selectedCustomers.add(cb.value) : state.selectedCustomers.delete(cb.value); updateBulk(); }));
+    $("#selAll").addEventListener("change", (e) => { $$(".sel", host).forEach((cb) => { cb.checked = e.target.checked; cb.dispatchEvent(new Event("change")); }); });
+  }
+
+  function updateBulk() {
+    const btn = $("#bulkDelete");
+    if (!btn) return;
+    btn.hidden = !state.selectedCustomers.size;
+    btn.textContent = `Delete selected (${state.selectedCustomers.size})`;
+  }
+
+  async function bulkDelete() {
+    const ids = [...state.selectedCustomers];
+    if (!(await confirmDialog({ title: "Delete customers?", message: `<p>Permanently delete <strong>${ids.length}</strong> customer(s)? Campaign history keeps their past send results.</p>`, confirmLabel: "Delete", danger: true }))) return;
+    try {
+      const r = await api.post("/customers/bulk-delete", { ids });
+      toast(`${r.deleted} customer(s) deleted.`);
+      loadCustomerTable();
+    } catch (error) { toast(error.message, "error"); }
+  }
+
+  async function exportCsv() {
+    try {
+      const response = await api.raw("/customers/export.csv");
+      const blob = await response.blob();
+      const url = URL.createObjectURL(blob);
+      const a = Object.assign(document.createElement("a"), { href: url, download: `recalliq-customers-${new Date().toISOString().slice(0, 10)}.csv` });
+      document.body.appendChild(a); a.click(); a.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 1000);
+      toast("CSV downloaded.");
+    } catch (error) { toast(error.message, "error"); }
+  }
+
+  const SAMPLE_CSV = `name,email,phone,lastOrderDate,totalSpent,orderCount,cartValue,birthday,preferredChannel,consent,engagementScore,supportTickets
+Aarav Mehta,aarav@example.com,+919900000001,2026-08-01,18400,8,0,1998-06-20,Email,true,32,1
+Mira Shah,mira@example.com,+919900000002,2026-11-04,6200,3,2600,1999-11-25,Email,true,70,0
+Kabir Rao,kabir@example.com,+919900000003,2026-07-18,58200,19,0,1995-07-02,Email,true,45,2
+Naina Kapoor,naina@example.com,+919900000004,2026-10-21,9200,4,1800,2000-06-18,SMS,true,60,0
+Dev Iyer,dev@example.com,+919900000005,2026-09-08,21600,7,0,1997-09-05,Email,false,40,1`;
+
+  function openImport() {
+    openModal({
+      title: "Import customers from CSV",
+      wide: true,
+      body: `
+        <p class="muted">Columns: <span class="mono">name</span> (required), <span class="mono">email, phone, lastOrderDate, totalSpent, orderCount, cartValue, birthday, preferredChannel, consent, engagementScore, supportTickets, notes</span>.
+        Dates as YYYY-MM-DD or DD/MM/YYYY. Consent: true/yes/1. Rows with an existing email update that customer instead of creating a duplicate.</p>
+        <div class="toolbar">
+          <label class="btn" for="csvFile">Choose CSV file</label>
+          <input type="file" id="csvFile" accept=".csv,text/csv" class="sr-only" />
+          <button class="btn btn-sm" type="button" id="sampleCsv">Paste example rows</button>
+          <label class="check"><input type="checkbox" id="skipExisting" /> Do not update existing customers</label>
+        </div>
+        <label class="field">CSV content<textarea id="csvText" spellcheck="false" style="min-height:220px" class="mono" placeholder="name,email,lastOrderDate,totalSpent,…"></textarea></label>
+        <div id="importResult"></div>
+        <p class="muted small">The example rows use <span class="mono">example.com</span> addresses, which cannot receive mail. Use real, consenting recipients for live sends.</p>`,
+      foot: `<button class="btn" data-close>Close</button><button class="btn btn-primary" id="doImport">Import</button>`,
+    });
+    $("#csvFile").addEventListener("change", async (e) => {
+      const file = e.target.files[0];
+      if (!file) return;
+      if (file.size > 2_500_000) { toast("File is larger than 2.5 MB. Split it into smaller files.", "error"); return; }
+      $("#csvText").value = await file.text();
+    });
+    $("#sampleCsv").addEventListener("click", () => { $("#csvText").value = SAMPLE_CSV; });
+    $("#doImport").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      const csv = $("#csvText").value;
+      if (!csv.trim()) { toast("Paste CSV content or choose a file first.", "warn"); return; }
+      try {
+        const r = await api.post("/customers/import", { csv, mode: $("#skipExisting").checked ? "skip-existing" : "merge" });
+        $("#importResult").innerHTML = `<div class="notice ${r.errors.length ? "warn" : "ok"}"><strong>${r.created} created, ${r.updated} updated, ${r.skipped} skipped.</strong>
+          ${r.errors.length ? `<ul class="clean">${r.errors.slice(0, 15).map((er) => `<li>Row ${er.row}: ${esc(er.message)}</li>`).join("")}${r.errors.length > 15 ? `<li>…and ${r.errors.length - 15} more</li>` : ""}</ul>` : ""}</div>`;
+        toast(`Import finished: ${r.created} created, ${r.updated} updated.`);
+        loadCustomerTable();
+      } catch (error) { $("#importResult").innerHTML = errorBox(error); }
+    }, "Importing…"));
+  }
+
+  function customerFormHtml(c = {}) {
+    const v = (k) => esc(c[k] ?? "");
+    return `<form id="customerForm" class="form-grid" novalidate>
+      <label class="field">Name *<input type="text" name="name" required maxlength="120" value="${v("name")}" /></label>
+      <label class="field">Email<input type="email" name="email" value="${v("email")}" /></label>
+      <label class="field">Phone<input type="text" name="phone" value="${v("phone")}" /></label>
+      <label class="field">Preferred channel<select name="preferredChannel">${CHANNELS.map((ch) => `<option ${c.preferredChannel === ch ? "selected" : ""}>${ch}</option>`).join("")}</select></label>
+      <label class="field">Last order date<input type="date" name="lastOrderDate" max="${new Date().toISOString().slice(0, 10)}" value="${v("lastOrderDate")}" /></label>
+      <label class="field">Birthday<input type="date" name="birthday" value="${v("birthday")}" /></label>
+      <label class="field">Total spent (₹)<input type="number" name="totalSpent" min="0" step="1" value="${v("totalSpent")}" /></label>
+      <label class="field">Order count<input type="number" name="orderCount" min="0" step="1" value="${v("orderCount")}" /></label>
+      <label class="field">Cart value (₹)<input type="number" name="cartValue" min="0" step="1" value="${v("cartValue")}" /></label>
+      <label class="field">Engagement score <small>0–100, e.g. from email/app activity</small><input type="number" name="engagementScore" min="0" max="100" step="1" value="${v("engagementScore")}" /></label>
+      <label class="field">Support tickets<input type="number" name="supportTickets" min="0" step="1" value="${v("supportTickets")}" /></label>
+      <div class="field" style="align-self:end"><label class="check"><input type="checkbox" name="consent" ${c.consent ? "checked" : ""} /> Has given marketing consent</label></div>
+      <label class="field full">Notes<textarea name="notes" maxlength="1000" style="min-height:70px">${v("notes")}</textarea></label>
+      <div class="full" id="formError"></div>
+    </form>`;
+  }
+
+  function readCustomerForm() {
+    const form = $("#customerForm");
+    const data = Object.fromEntries(new FormData(form).entries());
+    data.consent = form.consent.checked;
+    if (!data.name.trim()) throw new Error("Name is required.");
+    if (data.email && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(data.email.trim())) throw new Error("Enter a valid email address or leave it blank.");
+    return data;
+  }
+
+  function openCustomerForm(existing = null) {
+    openModal({
+      title: existing ? `Edit ${existing.name}` : "Add customer",
+      body: customerFormHtml(existing || { preferredChannel: "Email", consent: false }),
+      foot: `<button class="btn" data-close>Cancel</button><button class="btn btn-primary" id="saveCustomer">${existing ? "Save changes" : "Add customer"}</button>`,
+    });
+    $("#saveCustomer").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try {
+        const data = readCustomerForm();
+        const saved = existing ? await api.patch(`/customers/${existing.id}`, data) : await api.post("/customers", data);
+        toast(existing ? "Customer updated." : `${saved.name} added.`);
+        if (existing) openCustomer(saved.id); else closeModal();
+        loadCustomerTable();
+      } catch (error) { $("#formError").innerHTML = errorBox(error); }
+    }, "Saving…"));
+  }
+
+  function riskPanel(risk) {
+    if (!risk) return `<p class="muted">Not scored yet.</p>`;
+    const maxImpact = Math.max(0.01, ...[...risk.drivers, ...risk.protective].map((d) => Math.abs(d.impact)));
+    return `
+      <div class="risk-meter"><strong>${Math.round(risk.probability * 100)}%</strong><span>${badge(risk.level.toLowerCase(), `${risk.level} risk`)}</span>${risk.stale ? '<span class="chip">Data changed since scoring — rescore</span>' : ""}</div>
+      <p class="muted small">Scored ${esc(dateTime(risk.scoredAt))} by the ${esc(risk.model)} model.</p>
+      ${risk.reasons?.length ? `<h3>Why</h3><ul class="clean">${risk.reasons.map((r) => `<li>${esc(r)}</li>`).join("")}</ul>` : ""}
+      ${risk.drivers.length || risk.protective.length ? `<h3 style="margin-top:12px">Model factors</h3>
+        ${risk.drivers.map((d) => `<div class="driver"><span>${esc(d.label)} <span class="muted">(${esc(num(d.value))})</span> raises risk</span><div class="driver-bar"><span class="up" style="width:${(Math.abs(d.impact) / maxImpact) * 100}%"></span></div></div>`).join("")}
+        ${risk.protective.map((d) => `<div class="driver"><span>${esc(d.label)} <span class="muted">(${esc(num(d.value))})</span> lowers risk</span><div class="driver-bar"><span class="down" style="width:${(Math.abs(d.impact) / maxImpact) * 100}%"></span></div></div>`).join("")}` : ""}
+      <div class="stat-row">
+        <div><span>Next best action</span><strong style="font-size:0.95rem">${esc(risk.action)}</strong></div>
+        <div><span>Channel</span><strong style="font-size:0.95rem">${esc(risk.channel || "Do not contact")}</strong></div>
+        <div><span>Suggested offer</span><strong style="font-size:0.95rem">${esc(risk.offer)}</strong></div>
+      </div>
+      <p class="small muted">${esc(risk.channelNote)}</p>
+      ${risk.assumptions?.length ? `<div class="notice warn small">${risk.assumptions.map(esc).join("<br>")}</div>` : ""}`;
+  }
+
+  async function openCustomer(id) {
+    openModal({ title: "Customer", body: '<div class="loading"><span class="spinner"></span></div>', wide: true });
+    let c;
+    try { c = await api.get(`/customers/${id}`); } catch (error) { $("#modalBody").innerHTML = errorBox(error); return; }
+    openModal({
+      title: c.name,
+      wide: true,
+      body: `
+        <div class="grid grid-2">
+          <div>
+            <div class="stat-row">
+              <div><span>Last order</span><strong>${esc(date(c.lastOrderDate))}</strong></div>
+              <div><span>Orders</span><strong>${num(c.orderCount)}</strong></div>
+              <div><span>Total spent</span><strong>${inr(c.totalSpent)}</strong></div>
+              <div><span>Avg. order</span><strong>${inr(c.averageOrderValue)}</strong></div>
+              <div><span>Cart</span><strong>${inr(c.cartValue)}</strong></div>
+              <div><span>Engagement</span><strong>${c.engagementScore ?? "—"}</strong></div>
+            </div>
+            <p><strong>Email:</strong> ${c.email ? esc(c.email) : "—"} ${c.email ? (c.emailValid ? "" : badge("failed", "invalid")) : ""}<br>
+              <strong>Phone:</strong> ${esc(c.phone || "—")}<br>
+              <strong>Preferred channel:</strong> ${esc(c.preferredChannel)}<br>
+              <strong>Marketing consent:</strong> ${c.consent ? badge("yes", "Yes") : badge("no", "No")} <span class="muted small">updated ${esc(dateTime(c.consentUpdatedAt))}</span><br>
+              <strong>Birthday:</strong> ${esc(date(c.birthday))}<br>
+              <strong>Support tickets:</strong> ${num(c.supportTickets)}</p>
+            ${c.notes ? `<p class="notice small">${esc(c.notes)}</p>` : ""}
+            <h3 style="margin-top:16px">Email history</h3>
+            ${c.history.length ? `<div class="table-wrap"><table><thead><tr><th>Campaign</th><th>Status</th><th>When</th></tr></thead><tbody>
+              ${c.history.map((h) => `<tr><td>${esc(h.campaignName)}${h.reason ? `<span class="sub">${esc(h.reason)}</span>` : ""}</td><td>${badge(h.status)}</td><td>${esc(dateTime(h.at))}</td></tr>`).join("")}</tbody></table></div>` : `<p class="muted">No campaign has included this customer yet.</p>`}
+          </div>
+          <div class="card" style="box-shadow:none">
+            <div class="card-head"><h3>Churn risk</h3><button class="btn btn-sm" id="scoreOne" ${c.lastOrderDate ? "" : "disabled title=\"Add a last order date first\""}>${c.risk ? "Rescore" : "Score now"}</button></div>
+            <div id="riskBox">${riskPanel(c.risk)}</div>
+          </div>
+        </div>`,
+      foot: `<button class="btn btn-danger" id="delCustomer">Delete</button><span style="flex:1"></span><button class="btn" data-close>Close</button><button class="btn btn-dark" id="editCustomer">Edit</button>`,
+    });
+    $("#editCustomer").addEventListener("click", () => openCustomerForm(c));
+    $("#delCustomer").addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: `Delete ${c.name}?`, message: "<p>This permanently removes the customer. Past campaign results are kept.</p>", confirmLabel: "Delete", danger: true }))) return;
+      try { await api.del(`/customers/${c.id}`); toast("Customer deleted."); closeModal(); loadCustomerTable(); } catch (error) { toast(error.message, "error"); }
+    });
+    $("#scoreOne").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try { const r = await api.post("/risk/predict", { customerId: c.id }); $("#riskBox").innerHTML = riskPanel(r.risk); loadCustomerTable(); } catch (error) { $("#riskBox").innerHTML = errorBox(error) + riskPanel(c.risk); }
+    }, "Scoring…"));
+  }
+
+  // ================================================================ segments / AI recommendations
+  async function renderSegments() {
+    const { segments, placeholders } = await api.get("/segments");
+    state.placeholders = placeholders;
+    if (!state.segmentKey || !segments.find((s) => s.key === state.segmentKey)) state.segmentKey = (segments.find((s) => s.reachable) || segments[0]).key;
+    const total = segments.reduce((s, x) => s + x.size, 0);
+    view.innerHTML = `
+      <div class="page-head">
+        <div><p class="eyebrow">AI recommendation engine</p><h1>Who needs attention</h1><p>Segments are calculated from your customer records using the rules shown. Pick one, review the suggested message, then approve it as a campaign draft. Nothing is sent until you launch.</p></div>
+        <div class="actions"><a class="btn" href="#risk">Score churn risk</a></div>
+      </div>
+      ${!total ? `<div class="notice warn">No customers match any segment yet. <a href="#customers">Add or import customers</a> with last order dates, spend and cart values.</div><br>` : ""}
+      <div class="grid" style="grid-template-columns:minmax(240px,320px) 1fr">
+        <div class="segment-list" role="group" aria-label="Segments">
+          ${segments.map((s) => `<button class="segment-btn" type="button" data-key="${s.key}" aria-pressed="${s.key === state.segmentKey}">
+            <span class="row"><strong><span class="priority ${s.priority}" aria-hidden="true"></span>${esc(s.label)}</strong><span class="chip ${s.reachable ? "mint" : ""}">${s.size}</span></span>
+            <small>${esc(s.rule)}</small><small>${s.reachable} reachable by email</small></button>`).join("")}
+        </div>
+        <section class="card" id="segmentDetail"></section>
+      </div>`;
+    const show = (key) => {
+      state.segmentKey = key;
+      $$(".segment-btn", view).forEach((b) => b.setAttribute("aria-pressed", String(b.dataset.key === key)));
+      const s = segments.find((x) => x.key === key);
+      $("#segmentDetail").innerHTML = `
+        <div class="card-head"><div><p class="eyebrow">${esc(s.priority)} priority</p><h2>${esc(s.label)}</h2><p class="muted" style="margin:0">Rule: ${esc(s.rule)}</p></div>
+          <button class="btn btn-primary" id="approveSegment" ${s.reachable ? "" : "disabled"}>Create campaign draft</button></div>
+        <div class="stat-row">
+          <div><span>Matching customers</span><strong>${num(s.size)}</strong></div>
+          <div><span>Reachable by email</span><strong>${num(s.reachable)}</strong></div>
+          <div><span>Excluded: no consent</span><strong>${num(s.excluded.noConsent)}</strong></div>
+          <div><span>Excluded: bad/no email</span><strong>${num(s.excluded.invalidEmail)}</strong></div>
+          <div><span>Value at stake</span><strong>${inr(s.valueAtStake)}</strong></div>
+          <div><span>Avg. churn risk</span><strong>${s.averageRisk === null ? "—" : `${Math.round(s.averageRisk * 100)}%`}</strong></div>
+        </div>
+        <p class="small muted">${esc(s.valueRule)} ${s.averageRisk === null ? "No customers in this segment have a current risk score." : `Based on ${s.scoredCount} scored customer(s).`}</p>
+        <div class="grid grid-2">
+          <div>
+            <h3>Recommended channel</h3>
+            <p>${s.recommendedChannel ? `<strong>${esc(s.recommendedChannel)}</strong> — ` : ""}${esc(s.channelNote)}</p>
+            ${Object.keys(s.channelPreferences).length ? `<p class="small muted">Stated preferences: ${Object.entries(s.channelPreferences).map(([k, v]) => `${esc(k)} ${v}`).join(" · ")}</p>` : ""}
+            <h3>Next best action</h3><p>${esc(s.recommendation.action)}</p>
+            <h3>Suggested offer</h3><p>${esc(s.recommendation.offer)}</p>
+            <h3>Customers</h3>
+            ${s.preview.length ? `<div class="table-wrap"><table><thead><tr><th>Name</th><th>Last order</th><th>Email</th></tr></thead><tbody>
+              ${s.preview.map((c) => `<tr class="clickable" data-cust="${esc(c.id)}"><td>${esc(c.name)}${c.risk ? ` ${badge(c.risk.toLowerCase(), c.risk)}` : ""}</td><td>${c.daysSinceLastOrder === null ? "—" : `${c.daysSinceLastOrder}d ago`}</td><td>${c.emailable ? badge("sent", "reachable") : badge("skipped", "excluded")}</td></tr>`).join("")}
+            </tbody></table></div>${s.size > s.preview.length ? `<p class="small muted">…and ${s.size - s.preview.length} more.</p>` : ""}` : `<p class="muted">No matching customers.</p>`}
+          </div>
+          <div>
+            <h3>Personalised message</h3>
+            <div class="email-preview"><header><strong>Subject:</strong> <span id="segSubject">…</span></header><div class="body" id="segBody"><span class="spinner"></span></div></div>
+            <p class="small muted">Rendered for ${s.preview[0] ? esc(s.preview[0].name) : "a sample customer"}. Placeholders like {{firstName}} are filled per recipient.</p>
+          </div>
+        </div>`;
+      api.post("/campaigns/preview", { subject: s.recommendation.subject, body: s.recommendation.body, offer: s.recommendation.offer, customerId: s.preview[0]?.id })
+        .then((p) => { $("#segSubject").textContent = p.subject; $("#segBody").textContent = p.text; })
+        .catch((error) => { $("#segBody").innerHTML = errorBox(error); });
+      $$("[data-cust]").forEach((row) => row.addEventListener("click", () => openCustomer(row.dataset.cust)));
+      $("#approveSegment").addEventListener("click", () => openCampaignEditor({
+        name: `${s.label} – ${new Date().toLocaleDateString("en-IN", { day: "numeric", month: "short" })}`,
+        subject: s.recommendation.subject, body: s.recommendation.body, offer: s.recommendation.offer,
+        segmentKey: s.key, segmentLabel: s.label, audienceIds: s.customerIds, source: "AI recommendation",
+      }));
+    };
+    $$(".segment-btn", view).forEach((b) => b.addEventListener("click", () => show(b.dataset.key)));
+    show(state.segmentKey);
+  }
+
+  // ================================================================ campaign editor
+  async function openCampaignEditor(draft = {}) {
+    const editing = Boolean(draft.id);
+    openModal({ title: editing ? "Edit campaign draft" : "New campaign", body: '<div class="loading"><span class="spinner"></span></div>', wide: true });
+    const [{ segments, placeholders }, customerList] = await Promise.all([api.get("/segments"), api.get("/customers?limit=500&sort=name&order=asc")]);
+    state.placeholders = placeholders;
+    const selected = new Set(draft.audienceIds || []);
+    let mode = draft.segmentKey && draft.segmentKey !== "custom" ? draft.segmentKey : (selected.size ? "custom" : "");
+    const byId = new Map(customerList.items.map((c) => [c.id, c]));
+
+    openModal({
+      title: editing ? "Edit campaign draft" : "New campaign",
+      wide: true,
+      body: `
+        <div class="grid grid-2">
+          <form id="campaignForm" novalidate style="display:grid;gap:12px">
+            <label class="field">Campaign name *<input type="text" name="name" maxlength="120" required value="${esc(draft.name || "")}" /></label>
+            <label class="field">Audience
+              <select id="audienceMode">
+                <option value="">Choose a segment…</option>
+                ${segments.map((s) => `<option value="${s.key}" ${mode === s.key ? "selected" : ""}>${esc(s.label)} (${s.size}, ${s.reachable} reachable)</option>`).join("")}
+                <option value="custom" ${mode === "custom" ? "selected" : ""}>Pick customers manually</option>
+              </select>
+            </label>
+            <div id="manualPick" hidden>
+              <input type="search" id="pickSearch" placeholder="Filter customers…" style="margin-bottom:6px" />
+              <div id="pickList" style="max-height:200px;overflow:auto;border:1px solid var(--line);border-radius:8px;padding:6px 10px"></div>
+              ${customerList.total > customerList.items.length ? `<p class="small muted">Showing first ${customerList.items.length} customers.</p>` : ""}
+            </div>
+            <p class="small" id="audienceSummary"></p>
+            <label class="field">Subject *<input type="text" name="subject" maxlength="200" required value="${esc(draft.subject || "")}" /></label>
+            <label class="field">Offer <small>inserted where you write {{offer}}</small><input type="text" name="offer" maxlength="200" value="${esc(draft.offer || "")}" /></label>
+            <label class="field">Message *<textarea name="body" required style="min-height:200px">${esc(draft.body || "")}</textarea></label>
+            <div><span class="small muted">Insert placeholder:</span><div class="placeholder-list">${Object.entries(placeholders).map(([k, d]) => `<button type="button" data-ph="${k}" title="${esc(d)}">{{${k}}}</button>`).join("")}</div></div>
+            <p class="small muted">An unsubscribe note is added to every email automatically.</p>
+            <div id="campaignError"></div>
+          </form>
+          <div>
+            <div class="toolbar"><strong style="margin-right:auto">Preview</strong>
+              <label class="sr-only" for="previewFor">Preview for customer</label><select id="previewFor" style="max-width:240px"></select></div>
+            <div class="email-preview"><header><strong>Subject:</strong> <span id="pvSubject"></span></header><div class="body" id="pvBody"></div></div>
+          </div>
+        </div>`,
+      foot: `<button class="btn" data-close>Cancel</button><button class="btn btn-primary" id="saveCampaign">${editing ? "Save draft" : "Save as draft"}</button>`,
+    });
+
+    const form = $("#campaignForm");
+    let lastField = form.body;
+    ["subject", "offer", "body"].forEach((n) => form[n].addEventListener("focus", () => { lastField = form[n]; }));
+    $$("[data-ph]").forEach((b) => b.addEventListener("click", () => {
+      const f = lastField; const token = `{{${b.dataset.ph}}}`;
+      const start = f.selectionStart ?? f.value.length;
+      f.value = f.value.slice(0, start) + token + f.value.slice(f.selectionEnd ?? start);
+      f.focus(); f.selectionStart = f.selectionEnd = start + token.length;
+      schedulePreview();
+    }));
+
+    function renderPickList() {
+      const q = $("#pickSearch").value.toLowerCase();
+      $("#pickList").innerHTML = customerList.items.filter((c) => !q || `${c.name} ${c.email}`.toLowerCase().includes(q)).map((c) => `
+        <label class="check" style="display:flex;padding:3px 0"><input type="checkbox" value="${esc(c.id)}" ${selected.has(c.id) ? "checked" : ""} />
+        <span>${esc(c.name)} <span class="muted small">${esc(c.email || "no email")}${c.emailable ? "" : " · not emailable"}</span></span></label>`).join("") || '<p class="muted small">No customers.</p>';
+      $$("#pickList input").forEach((cb) => cb.addEventListener("change", () => { cb.checked ? selected.add(cb.value) : selected.delete(cb.value); updateAudience(); }));
+    }
+    function updateAudience() {
+      const members = [...selected].map((id) => byId.get(id)).filter(Boolean);
+      const reachable = members.filter((c) => c.emailable).length;
+      $("#audienceSummary").innerHTML = selected.size ? `<strong>${selected.size}</strong> customer(s) selected · <strong>${reachable}</strong> can be emailed now; the rest will be recorded as skipped with a reason.` : '<span class="muted">No audience selected yet.</span>';
+      const options = members.slice(0, 50);
+      const current = $("#previewFor").value;
+      $("#previewFor").innerHTML = `<option value="">Sample customer</option>${options.map((c) => `<option value="${esc(c.id)}">${esc(c.name)}</option>`).join("")}`;
+      if (options.some((c) => c.id === current)) $("#previewFor").value = current;
+      else if (options[0]) $("#previewFor").value = options[0].id;
+      schedulePreview();
+    }
+    $("#audienceMode").addEventListener("change", (e) => {
+      mode = e.target.value;
+      if (mode && mode !== "custom") { selected.clear(); segments.find((s) => s.key === mode).customerIds.forEach((id) => selected.add(id)); }
+      $("#manualPick").hidden = mode !== "custom";
+      if (mode === "custom") renderPickList();
+      updateAudience();
+    });
+    $("#pickSearch").addEventListener("input", renderPickList);
+    $("#manualPick").hidden = mode !== "custom";
+    if (mode === "custom") renderPickList();
+
+    let pvTimer;
+    function schedulePreview() {
+      clearTimeout(pvTimer);
+      pvTimer = setTimeout(async () => {
+        try {
+          const p = await api.post("/campaigns/preview", { subject: form.subject.value, body: form.body.value, offer: form.offer.value, customerId: $("#previewFor").value || undefined });
+          $("#pvSubject").textContent = p.subject; $("#pvBody").textContent = p.text;
+        } catch (error) { $("#pvBody").textContent = error.message; }
+      }, 300);
+    }
+    ["subject", "offer", "body"].forEach((n) => form[n].addEventListener("input", schedulePreview));
+    $("#previewFor").addEventListener("change", schedulePreview);
+    updateAudience();
+
+    $("#saveCampaign").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      const seg = segments.find((s) => s.key === mode);
+      const payload = {
+        name: form.name.value, subject: form.subject.value, body: form.body.value, offer: form.offer.value,
+        segmentKey: seg ? seg.key : "custom", segmentLabel: seg ? seg.label : "Custom audience", audienceIds: [...selected],
+        source: draft.source || "manual",
+      };
+      if (!payload.name.trim() || !payload.subject.trim() || !payload.body.trim()) { $("#campaignError").innerHTML = errorBox("Name, subject and message are required."); return; }
+      if (!payload.audienceIds.length) { $("#campaignError").innerHTML = errorBox("Choose an audience."); return; }
+      try {
+        const saved = editing ? await api.put(`/campaigns/${draft.id}`, payload) : await api.post("/campaigns", payload);
+        toast(editing ? "Draft saved." : "Campaign draft created. Review it, send a test, then launch.");
+        if (route().name === "campaigns") renderCampaignsList();
+        openCampaign(saved.id);
+      } catch (error) { $("#campaignError").innerHTML = errorBox(error); }
+    }, "Saving…"));
+  }
+
+  // ================================================================ campaigns
+  async function renderCampaigns(params) {
+    view.innerHTML = `
+      <div class="page-head">
+        <div><p class="eyebrow">Campaigns</p><h1>Email campaigns</h1><p>Drafts, launches and real sending results from the Gmail API. <strong>Sent</strong> means Gmail accepted the message; it does not prove inbox delivery.</p></div>
+        <div class="actions"><button class="btn btn-primary" id="newCampaign">New campaign</button></div>
+      </div>
+      ${state.gmail && !state.gmail.connected ? `<div class="notice warn">Gmail is not connected, so campaigns cannot be launched. <a href="#settings">Connect Gmail</a>.</div><br>` : ""}
+      <section class="card"><div id="campaignList"><div class="loading"><span class="spinner"></span></div></div></section>`;
+    $("#newCampaign").addEventListener("click", () => openCampaignEditor({}));
+    await renderCampaignsList();
+    if (params.get("new")) openCampaignEditor({});
+    if (params.get("id")) openCampaign(params.get("id"));
+  }
+
+  const progressBar = (counts = {}) => {
+    const t = counts.total || 0;
+    if (!t) return '<span class="muted small">No recipients yet</span>';
+    return `<div class="progress" role="img" aria-label="Sent ${counts.sent}, failed ${counts.failed}, queued ${counts.queued + (counts.sending || 0)}, skipped ${counts.skipped} of ${t}">
+      ${["sent", "failed", "sending", "queued", "skipped"].map((k) => (counts[k] ? `<span class="${k}" style="flex:${counts[k]}"></span>` : "")).join("")}</div>
+      <span class="sub">${counts.sent} sent · ${counts.failed} failed · ${counts.skipped} skipped · ${counts.queued + (counts.sending || 0)} queued</span>`;
+  };
+
+  async function renderCampaignsList() {
+    const host = $("#campaignList");
+    if (!host) return;
+    let list;
+    try { list = await api.get("/campaigns"); } catch (error) { host.innerHTML = errorBox(error); return; }
+    if (!list.length) {
+      host.innerHTML = `<div class="empty"><strong>No campaigns yet</strong>Start from an AI recommendation or write your own.<br><a class="btn btn-primary" href="#segments">See recommendations</a></div>`;
+      return;
+    }
+    host.innerHTML = `<div class="table-wrap"><table>
+      <thead><tr><th>Campaign</th><th>Status</th><th>Audience</th><th style="min-width:220px">Results</th><th>Created</th><th>Launched</th></tr></thead>
+      <tbody>${list.map((c) => `<tr class="clickable" data-id="${esc(c.id)}">
+        <td><strong>${esc(c.name)}</strong><span class="sub">${esc(c.segmentLabel || "")}${c.source === "AI recommendation" ? " · AI" : ""}</span></td>
+        <td>${badge(c.status)}${c.lastError && c.status === "paused" ? `<span class="sub" title="${esc(c.lastError)}">needs attention</span>` : ""}</td>
+        <td>${num(c.audienceCount)}</td><td>${c.status === "draft" ? '<span class="muted small">Not launched</span>' : progressBar(c.counts)}</td>
+        <td>${esc(dateTime(c.createdAt))}</td><td>${esc(dateTime(c.launchedAt))}</td></tr>`).join("")}</tbody></table></div>`;
+    $$("tr[data-id]", host).forEach((row) => row.addEventListener("click", () => openCampaign(row.dataset.id)));
+    if (list.some((c) => c.status === "sending") && !modal.open && !state.poll) {
+      state.poll = setInterval(async () => {
+        if (route().name !== "campaigns" || modal.open) return stopPoll();
+        const latest = await api.get("/campaigns").catch(() => null);
+        if (latest && !latest.some((c) => c.status === "sending")) stopPoll();
+        renderCampaignsList();
+      }, 3000);
     }
   }
 
-  values.push(current.trim());
-  return values;
-}
+  async function openCampaign(id, { keepFilter } = {}) {
+    stopPoll();
+    if (!modal.open) openModal({ title: "Campaign", body: '<div class="loading"><span class="spinner"></span></div>', wide: true });
+    let c;
+    try { c = await api.get(`/campaigns/${id}`); } catch (error) { $("#modalBody").innerHTML = errorBox(error); return; }
+    const filter = keepFilter ?? "all";
+    const recipients = c.recipients || [];
+    const counts = c.counts || {};
+    const buttons = [];
+    if (c.status === "draft") buttons.push('<button class="btn btn-danger" data-act="delete">Delete</button>', '<span style="flex:1"></span>', '<button class="btn" data-act="edit">Edit</button>', '<button class="btn" data-act="test">Send test</button>', '<button class="btn btn-primary" data-act="launch">Review &amp; launch</button>');
+    if (c.status === "sending") buttons.push('<button class="btn" data-act="pause">Pause</button>', '<button class="btn btn-danger" data-act="cancel">Cancel remaining</button>');
+    if (c.status === "paused") buttons.push('<button class="btn btn-danger" data-act="cancel">Cancel remaining</button>', '<button class="btn btn-primary" data-act="resume">Resume</button>');
+    if (["completed", "cancelled"].includes(c.status)) buttons.push('<button class="btn btn-danger" data-act="delete">Delete</button>', '<span style="flex:1"></span>');
+    if (c.status !== "draft") buttons.push('<button class="btn" data-act="duplicate">Duplicate as draft</button>');
 
-function csvFromCustomers() {
-  const headers = [
-    "name",
-    "email",
-    "phone",
-    "lastOrderDate",
-    "totalSpent",
-    "orderCount",
-    "cartValue",
-    "birthday",
-    "preferredChannel",
-    "consent",
-  ];
-
-  return [
-    headers.join(","),
-    ...customers.map((customer) =>
-      headers
-        .map((header) => {
-          const value = String(customer[header] ?? "");
-          return value.includes(",") ? `"${value}"` : value;
-        })
-        .join(","),
-    ),
-  ].join("\n");
-}
-
-function bestChannelFor(list, fallback = "WhatsApp") {
-  const counts = list.reduce((acc, customer) => {
-    if (!customer.consent) return acc;
-    acc[customer.preferredChannel] = (acc[customer.preferredChannel] || 0) + 1;
-    return acc;
-  }, {});
-
-  return Object.entries(counts).sort((a, b) => b[1] - a[1])[0]?.[0] || fallback;
-}
-
-function buildSegmentData() {
-  if (!customers.length) {
-    segmentData = { ...fallbackSegments };
-    return;
-  }
-
-  const consenting = customers.filter((customer) => customer.consent);
-  const sleeping = consenting.filter(
-    (customer) => daysSince(customer.lastOrderDate) >= 60 && customer.totalSpent >= 10000,
-  );
-  const cart = consenting.filter((customer) => customer.cartValue >= 1000);
-  const birthday = consenting.filter((customer) => isBirthdaySoon(customer.birthday));
-  const vip = consenting.filter(
-    (customer) => customer.totalSpent >= 50000 || (customer.orderCount >= 10 && daysSince(customer.lastOrderDate) >= 45),
-  );
-
-  segmentData = {
-    sleeping: makeSegment({
-      key: "sleeping",
-      title: "Sleeping loyalists",
-      customers: sleeping,
-      fallback: fallbackSegments.sleeping,
-      campaign: "Loyalty Wake-Up",
-      action: "Send loyalty win-back offer",
-      message:
-        "We saved your loyalty perks. Come back this week and get 15% off your next order.",
-    }),
-    cart: makeSegment({
-      key: "cart",
-      title: "Cart abandoners",
-      customers: cart,
-      fallback: fallbackSegments.cart,
-      campaign: "Cart Rescue",
-      action: "Send saved-cart reminder",
-      message:
-        "Your picks are still waiting. Complete your order today and unlock free delivery.",
-    }),
-    birthday: makeSegment({
-      key: "birthday",
-      title: "Birthday window",
-      customers: birthday,
-      fallback: fallbackSegments.birthday,
-      campaign: "Birthday Spark",
-      action: "Send birthday reward journey",
-      message:
-        "Your birthday reward is ready. Celebrate with a special offer picked for you.",
-    }),
-    vip: makeSegment({
-      key: "vip",
-      title: "VIP churn watch",
-      customers: vip,
-      fallback: fallbackSegments.vip,
-      campaign: "VIP Save Desk",
-      action: "Send VIP concierge offer",
-      message:
-        "We noticed you have been away. Your private preview and premium reward are ready.",
-    }),
-  };
-}
-
-function makeSegment({ title, customers: list, fallback, campaign, action, message }) {
-  const audienceCount = list.length;
-  const predictedRevenue = list.reduce((sum, customer) => {
-    const base = customer.cartValue || Math.max(customer.totalSpent / Math.max(customer.orderCount, 1), 800);
-    return sum + base * 0.42;
-  }, 0);
-  const channel = bestChannelFor(list, fallback.channel);
-  const conversion = Math.min(18, Math.max(4.2, 6 + audienceCount * 0.45));
-  const opens = channel.includes("WhatsApp") ? 68 : channel.includes("Email") ? 52 : 46;
-
-  return {
-    title,
-    channel,
-    customers: list,
-    audienceCount,
-    audience: `${audienceCount} customers`,
-    value: `${rupees(predictedRevenue)} predicted recovery`,
-    reason: audienceCount
-      ? `${audienceCount} consenting customers match this pattern. ${channel} has the strongest reachable audience based on their saved channel preference.`
-      : "No consenting customers currently match this segment. Add or import customer data to activate it.",
-    action,
-    urgency: audienceCount ? "Launch in the selected send window" : "Needs matching customer data",
-    campaign,
-    message,
-    opens: `${opens}%`,
-    conversions: `${conversion.toFixed(1)}%`,
-    cost: rupees(Math.max(500, audienceCount * 55)),
-  };
-}
-
-function updateSignals() {
-  const uniqueFlagged = new Set(
-    Object.values(segmentData).flatMap((segment) => segment.customers.map((customer) => customer.id)),
-  );
-  const flagged = customers.length ? uniqueFlagged.size : 0;
-  const recovery = Object.values(segmentData).reduce((sum, segment) => {
-    const value = segment.customers.reduce((inner, customer) => inner + (customer.cartValue || customer.totalSpent * 0.08), 0);
-    return sum + value;
-  }, 0);
-
-  document.querySelector("#flaggedCount").textContent = String(flagged);
-  document.querySelector("#totalRecovery").textContent = customers.length ? rupees(recovery) : "Rs. 8.4L";
-  document.querySelector("#bestChannel").textContent = customers.length ? bestChannelFor(customers) : "WhatsApp";
-  document.querySelector("#predictedLift").textContent = customers.length ? `${Math.min(31, 12 + flagged * 1.4).toFixed(1)}%` : "18.7%";
-}
-
-function renderCustomerTable() {
-  document.querySelector("#customerSummary").textContent = `${customers.length} customers loaded`;
-  document.querySelector("#dataHealth").textContent = customers.length ? "Data active" : "Awaiting data";
-
-  const table = document.querySelector("#customerTable");
-  if (!customers.length) {
-    table.innerHTML = '<div class="empty-state">Import CSV, load sample data, or add a customer manually.</div>';
-    return;
-  }
-
-  table.innerHTML = `
-    <div class="customer-head">
-      <span>Name</span>
-      <span>Last order</span>
-      <span>Spent</span>
-      <span>Cart</span>
-      <span>Channel</span>
-      <span>Consent</span>
-    </div>
-    ${customers
-      .slice(0, 10)
-      .map(
-        (customer) => `
-          <div class="customer-row">
-            <strong>${customer.name}</strong>
-            <span>${customer.lastOrderDate || "Missing"}</span>
-            <span>${rupees(customer.totalSpent)}</span>
-            <span>${rupees(customer.cartValue)}</span>
-            <span>${customer.preferredChannel}</span>
-            <span class="state-pill">${customer.consent ? "Yes" : "No"}</span>
-          </div>
-        `,
-      )
-      .join("")}
-  `;
-}
-
-function activeSegmentKey() {
-  return document.querySelector(".customer-card.active").dataset.segment;
-}
-
-function matchesAudienceSearch(card) {
-  const query = document.querySelector("#audienceSearch").value.trim().toLowerCase();
-  return !query || card.textContent.toLowerCase().includes(query);
-}
-
-function updatePulse(title, text) {
-  const toast = document.querySelector("#toast");
-  toast.textContent = `${title}. ${text}`;
-}
-
-function renderSegment(segmentKey) {
-  const data = segmentData[segmentKey];
-  fields.title.textContent = data.title;
-  fields.reason.textContent = data.reason;
-  fields.audience.textContent = data.audience;
-  fields.value.textContent = data.value;
-  fields.action.textContent = data.action;
-  fields.urgency.textContent = data.urgency;
-  fields.campaign.textContent = data.campaign;
-  fields.message.textContent = data.message;
-  fields.opens.textContent = data.opens;
-  fields.conversions.textContent = data.conversions;
-  fields.cost.textContent = data.cost;
-  fields.draftStatus.textContent = data.audienceCount ? "Ready for approval" : "Needs data";
-  document.querySelector("#launchCampaign").disabled = customers.length > 0 && data.audienceCount === 0;
-  renderAIReasoning(data);
-
-  document.querySelectorAll(".customer-card").forEach((card) => {
-    const segment = segmentData[card.dataset.segment];
-    card.querySelector("small").textContent = customers.length
-      ? `${segment.audienceCount} matched · ${segment.channel}`
-      : card.querySelector("small").textContent;
-    card.hidden = !matchesAudienceSearch(card);
-    card.classList.toggle("active", card.dataset.segment === segmentKey);
-  });
-
-}
-
-function renderAIReasoning(data) {
-  const recovery = data.value.replace(" predicted recovery", "");
-  const conversions = Math.max(1, Math.round(data.audienceCount * (Number.parseFloat(data.conversions) / 100)));
-  const lift = customers.length ? Math.min(31, 18 + Math.round(data.audienceCount / 20)) : 31;
-  const confidence = customers.length
-    ? Math.min(94, Math.max(72, 87 + Math.round((data.audienceCount - 248) / 100)))
-    : 87;
-  const channel = data.channel.split(" + ")[0].replace(" first", "");
-
-  fields.compactAudienceTitle.textContent = data.title;
-  fields.compactAudience.textContent = data.title;
-  fields.compactChannel.textContent = channel;
-  fields.compactRecovery.textContent = customers.length ? recovery : "Rs. 5.9L";
-  fields.modalAudienceCount.textContent = data.audience;
-  fields.modalChannel.textContent = channel;
-  fields.forecastRecovery.textContent = customers.length ? recovery : "Rs. 5.9L";
-  fields.forecastConversions.textContent = `${customers.length ? conversions : 31} customers`;
-  fields.forecastLift.textContent = `${lift}%`;
-  fields.forecastAudienceSize.textContent = data.audience;
-  fields.forecastConfidence.textContent = `${confidence}%`;
-  fields.confidenceValue.textContent = `${confidence}%`;
-  fields.confidenceFill.style.setProperty("--confidence", `${confidence}%`);
-  fields.reasoningSummary.textContent = `Launch ${articleFor(channel)} ${channel} loyalty win-back campaign during today's 6:00 PM send window. This audience has high recovery potential and strong channel reach.`;
-  document.querySelectorAll("[data-channel-chip]").forEach((chip) => {
-    chip.classList.toggle("selected", chip.dataset.channelChip === channel);
-  });
-}
-
-function articleFor(value) {
-  return /^[aeiou]/i.test(value) ? "an" : "a";
-}
-
-function recalculate() {
-  buildSegmentData();
-  updateSignals();
-  renderCustomerTable();
-  renderSegment(activeSegmentKey());
-}
-
-function formatBudget(value) {
-  return `Rs. ${Math.round(Number(value) / 1000)}K`;
-}
-
-function campaignState(campaign) {
-  if (campaign.progress >= 100) return "Completed";
-  if (campaign.progress >= 58) return "Optimizing";
-  if (campaign.progress >= 25) return "Sending";
-  return "Queued";
-}
-
-function renderCampaignTable() {
-  const table = document.querySelector("#campaignTable");
-  if (!campaigns.length) {
-    table.innerHTML =
-      '<div class="empty-state">No campaigns launched yet. Approve one from the campaign draft.</div>';
-    return;
-  }
-
-  const rows = campaigns
-    .map((campaign) => {
-      const state = campaignState(campaign);
-      return `
-        <div class="campaign-row">
-          <strong>${campaign.name}</strong>
-          <span>${campaign.segment}</span>
-          <span>${campaign.channel}</span>
-          <span class="state-pill">${state}</span>
+    const shown = filter === "all" ? recipients : recipients.filter((r) => r.status === filter || (filter === "queued" && r.status === "sending"));
+    openModal({
+      title: c.name,
+      wide: true,
+      body: `
+        <div class="toolbar">${badge(c.status)} <span class="muted small">Created ${esc(dateTime(c.createdAt))}${c.launchedAt ? ` · launched ${esc(dateTime(c.launchedAt))}` : ""}${c.completedAt ? ` · finished ${esc(dateTime(c.completedAt))}` : ""}</span>
+          ${c.status === "sending" ? '<span class="chip mint"><span class="spinner" style="width:12px;height:12px;border-width:2px"></span> Sending… updates every 2s</span>' : ""}</div>
+        ${c.lastError ? `<div class="notice ${c.status === "paused" ? "warn" : "error"}">${esc(c.lastError)}${/reconnect/i.test(c.lastError) ? ' <a href="#settings">Open Settings</a>' : ""}</div>` : ""}
+        ${c.status === "draft" ? `<div class="notice">Draft for <strong>${num(c.audienceCount)}</strong> customer(s) in <em>${esc(c.segmentLabel)}</em>. Eligibility (consent, valid email, duplicates) is checked when you launch.</div>` : `
+        <div class="stat-row">
+          <div><span>Recipients</span><strong>${num(counts.total)}</strong></div>
+          <div><span>Sent (Gmail accepted)</span><strong style="color:var(--st-sent)">${num(counts.sent)}</strong></div>
+          <div><span>Failed</span><strong style="color:var(--st-failed)">${num(counts.failed)}</strong></div>
+          <div><span>Skipped</span><strong style="color:#8f6905">${num(counts.skipped)}</strong></div>
+          <div><span>Queued</span><strong style="color:var(--st-queued)">${num((counts.queued || 0) + (counts.sending || 0))}</strong></div>
+          <div><span>Opens / clicks</span><strong style="font-size:0.9rem">Not tracked</strong></div>
+        </div>${progressBar(counts)}`}
+        <div class="grid grid-2" style="margin-top:16px">
+          <div class="email-preview"><header><span class="muted small">Template — placeholders are filled per recipient</span><br><strong>Subject:</strong> ${esc(c.subject)}</header><div class="body">${esc(c.body)}${c.offer ? `\n\n<span class="muted">{{offer}} = ${esc(c.offer)}</span>` : ""}</div></div>
           <div>
-            <div class="mini-progress" aria-label="${campaign.progress}% delivery progress">
-              <span style="--progress: ${campaign.progress}%"></span>
-            </div>
-            <small>${campaign.delivered} delivered - ${campaign.conversions} conversions</small>
+            ${recipients.length ? `
+              <div class="toolbar"><strong style="margin-right:auto">Recipients</strong>
+                <select id="rcptFilter" aria-label="Filter recipients"><option value="all">All (${recipients.length})</option>${["sent", "failed", "skipped", "queued"].map((s) => `<option value="${s}" ${filter === s ? "selected" : ""}>${STATUS_LABEL[s]} (${s === "queued" ? (counts.queued || 0) + (counts.sending || 0) : counts[s] || 0})</option>`).join("")}</select></div>
+              <div class="table-wrap" style="max-height:340px;overflow:auto"><table><thead><tr><th>Customer</th><th>Status</th><th>Details</th></tr></thead><tbody>
+                ${shown.map((r) => `<tr><td><strong>${esc(r.name)}</strong><span class="sub">${esc(r.email || "—")}</span></td><td>${badge(r.status)}</td>
+                  <td class="small">${r.messageId ? `<span class="mono" title="Gmail message ID">${esc(r.messageId)}</span><span class="sub">${esc(dateTime(r.sentAt))}${r.attempts > 1 ? ` · ${r.attempts} attempts` : ""}</span>` : ""}${r.reason ? esc(r.reason) : ""}</td></tr>`).join("") || '<tr><td colspan="3" class="muted">None.</td></tr>'}
+              </tbody></table></div>` : `<p class="muted">Recipients are listed here after launch.</p>`}
           </div>
+        </div>`,
+      foot: `${buttons.join("")}<button class="btn" data-close>Close</button>`,
+    });
+    $("#rcptFilter")?.addEventListener("change", (e) => openCampaign(c.id, { keepFilter: e.target.value }));
+    $$("[data-act]", $("#modalFoot")).forEach((b) => b.addEventListener("click", () => campaignAction(b.dataset.act, c, b)));
+    if (c.status === "sending") {
+      state.poll = setInterval(async () => {
+        if (!modal.open) return stopPoll();
+        const latest = await api.get(`/campaigns/${c.id}`).catch(() => null);
+        if (!latest) return;
+        if (latest.status !== "sending" || JSON.stringify(latest.counts) !== JSON.stringify(c.counts)) {
+          const f = $("#rcptFilter")?.value;
+          openCampaign(c.id, { keepFilter: f });
+          if (latest.status !== "sending") { renderCampaignsList(); toast(`"${latest.name}" ${latest.status}: ${latest.counts.sent} sent, ${latest.counts.failed} failed, ${latest.counts.skipped} skipped.`, latest.counts.failed ? "warn" : "ok"); }
+        }
+      }, 2000);
+    }
+  }
+
+  async function campaignAction(action, c, button) {
+    const refresh = () => { renderCampaignsList(); refreshStatus(); };
+    try {
+      if (action === "edit") return openCampaignEditor(c);
+      if (action === "test") return sendCampaignTest(c);
+      if (action === "delete") {
+        if (!(await confirmDialog({ title: "Delete campaign?", message: `<p>Delete <strong>${esc(c.name)}</strong>${c.status !== "draft" ? " and its sending history" : ""}? This cannot be undone.</p>`, confirmLabel: "Delete", danger: true }))) return;
+        await api.del(`/campaigns/${c.id}`); toast("Campaign deleted."); closeModal(); return refresh();
+      }
+      if (action === "duplicate") { const d = await api.post(`/campaigns/${c.id}/duplicate`); toast("Copied to a new draft."); refresh(); return openCampaign(d.id); }
+      if (action === "pause") { await withBusy(button, () => api.post(`/campaigns/${c.id}/pause`), "Pausing…"); toast("Campaign paused. The message currently being sent (if any) will finish."); }
+      if (action === "resume") { await withBusy(button, () => api.post(`/campaigns/${c.id}/resume`), "Resuming…"); toast("Sending resumed."); }
+      if (action === "cancel") {
+        if (!(await confirmDialog({ title: "Cancel remaining sends?", message: "<p>Recipients not yet sent will be marked <strong>skipped</strong>. Emails already sent cannot be recalled.</p>", confirmLabel: "Cancel remaining", danger: true }))) return;
+        await api.post(`/campaigns/${c.id}/cancel`); toast("Campaign cancelled.");
+      }
+      if (action === "launch") return launchFlow(c, button);
+      refresh();
+      openCampaign(c.id);
+    } catch (error) { toast(error.message, "error"); }
+  }
+
+  async function launchFlow(c, button) {
+    await refreshStatus();
+    if (!state.gmail?.connected) {
+      toast(state.gmail?.needsReconnect ? "Gmail must be reconnected before launching." : "Connect Gmail in Settings before launching.", "error");
+      return;
+    }
+    const el = await withBusy(button, () => api.get(`/campaigns/${c.id}/eligibility`), "Checking…");
+    const reasons = Object.entries(el.skippedReasons);
+    const ok = await confirmDialog({
+      title: "Launch campaign?",
+      message: `<p>RecallIQ will send <strong>${el.counts.queued}</strong> personalised email(s) from <strong>${esc(state.gmail.email || "your Gmail account")}</strong>, one at a time.</p>
+        ${reasons.length ? `<p><strong>${el.counts.skipped}</strong> customer(s) will be skipped:</p><ul class="clean">${reasons.map(([r, n]) => `<li>${esc(r)}: ${n}</li>`).join("")}</ul>` : ""}
+        ${el.counts.queued ? "<p class=\"small muted\">You can pause or cancel while it is sending. Sent emails cannot be recalled.</p>" : '<div class="notice error">Nobody in this audience can be emailed.</div>'}`,
+      confirmLabel: el.counts.queued ? `Send ${el.counts.queued} email(s)` : "OK",
+    });
+    if (!ok || !el.counts.queued) return;
+    try {
+      const result = await api.post(`/campaigns/${c.id}/launch`);
+      toast(`Launched: ${result.counts.queued} queued, ${result.counts.skipped} skipped.`);
+      if (result.warning) toast(result.warning, "warn");
+      renderCampaignsList();
+      openCampaign(c.id);
+    } catch (error) { toast(error.message, "error"); openCampaign(c.id); }
+  }
+
+  async function sendCampaignTest(c) {
+    await refreshStatus();
+    const to = state.gmail?.email || state.user.email;
+    openModal({
+      title: "Send a test of this campaign",
+      body: `<p>Renders the campaign for a chosen customer and sends it <strong>only</strong> to the address below, with “[TEST]” in the subject. No customer is emailed.</p>
+        <div class="form-grid">
+          <label class="field">Send to<input type="email" id="testTo" value="${esc(to)}" /></label>
+          <label class="field">Render as customer<select id="testAs"><option value="">Sample data</option></select></label>
+        </div><div id="testResult"></div>`,
+      foot: `<button class="btn" id="backToCampaign">Back</button><button class="btn btn-primary" id="sendTest">Send test</button>`,
+    });
+    api.get("/customers?limit=500&sort=name&order=asc").then((r) => {
+      const ids = new Set(c.audienceIds);
+      $("#testAs").innerHTML = `<option value="">Sample data</option>${r.items.filter((x) => ids.has(x.id)).slice(0, 100).map((x) => `<option value="${esc(x.id)}">${esc(x.name)}</option>`).join("")}`;
+    }).catch(() => {});
+    $("#backToCampaign").addEventListener("click", () => openCampaign(c.id));
+    $("#sendTest").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try {
+        const r = await api.post("/gmail/test", { to: $("#testTo").value, campaignId: c.id, customerId: $("#testAs").value || undefined });
+        $("#testResult").innerHTML = `<div class="notice ok">Gmail accepted the test (message ID <span class="mono">${esc(r.messageId)}</span>). ${esc(r.note)}</div>`;
+      } catch (error) { $("#testResult").innerHTML = errorBox(error); }
+    }, "Sending…"));
+  }
+
+  // ================================================================ churn risk
+  async function renderRisk() {
+    const ml = await api.get("/health/ml");
+    state.ml = ml;
+    const list = await api.get("/customers?limit=500&sort=risk&order=desc");
+    const m = ml.metrics || {};
+    view.innerHTML = `
+      <div class="page-head">
+        <div><p class="eyebrow">AI risk prediction</p><h1>Churn risk</h1><p>The Python ML service estimates each customer's probability of churning from recency, orders, spend, engagement, support tickets and cart value.</p></div>
+        <div class="actions"><button class="btn btn-primary" id="scoreAll" ${ml.reachable && list.total ? "" : "disabled"}>Score all customers</button></div>
+      </div>
+      ${ml.reachable ? `
+        <div class="notice ${ml.provenance === "synthetic" ? "warn" : "ok"}">
+          <strong>Model: ${esc(ml.provenance === "synthetic" ? "Synthetic-data demonstration model" : "Model trained on your data")}.</strong> ${esc(ml.description || "")}
+          ${m.roc_auc ? `<br>Hold-out metrics (${esc(ml.provenance)} data): ROC-AUC ${m.roc_auc}, accuracy ${m.accuracy}, precision ${m.precision}, recall ${m.recall}. <span class="small">${esc(ml.metrics_note || "")}</span>` : ""}
+        </div>` : `<div class="notice error"><strong>ML service unavailable.</strong> ${esc(ml.error)}</div>`}
+      <br>
+      <section class="card">
+        ${list.total ? `<div class="table-wrap"><table>
+          <thead><tr><th>Customer</th><th>Churn risk</th><th>Top reason</th><th>Next best action</th><th>Channel</th><th>Scored</th></tr></thead>
+          <tbody>${list.items.map((c) => `<tr class="clickable" data-id="${esc(c.id)}">
+            <td><strong>${esc(c.name)}</strong><span class="sub">${c.daysSinceLastOrder === null ? "no order date" : `${c.daysSinceLastOrder} days since last order`}</span></td>
+            <td>${riskBadge(c.risk)}</td><td class="small">${esc(c.risk?.reasons?.[0] || "—")}</td><td class="small">${esc(c.risk?.action || "—")}</td>
+            <td class="small">${c.risk ? esc(c.risk.channel || "Do not contact") : "—"}</td><td class="small">${esc(dateTime(c.risk?.scoredAt))}</td></tr>`).join("")}</tbody></table></div>`
+          : `<div class="empty"><strong>No customers to score</strong><a class="btn" href="#customers">Add customers</a></div>`}
+      </section>`;
+    $$("tr[data-id]", view).forEach((row) => row.addEventListener("click", () => openCustomer(row.dataset.id)));
+    $("#scoreAll")?.addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try {
+        const r = await api.post("/risk/score-all");
+        toast(`Scored ${r.scored} of ${r.total} customer(s).${r.skipped.length ? ` ${r.skipped.length} skipped (missing last order date).` : ""}`, r.skipped.length ? "warn" : "ok");
+        renderRisk();
+      } catch (error) { toast(error.message, "error"); }
+    }, "Scoring…"));
+    modal.addEventListener("close", () => { if (route().name === "risk") renderRisk(); }, { once: true });
+  }
+
+  // ================================================================ settings
+  async function renderSettings(params) {
+    if (params.get("gmail") === "connected") { toast("Gmail connected. Send a test email to confirm it works."); history.replaceState(null, "", "#settings"); }
+    if (params.get("gmail") === "denied") { toast("Gmail connection was cancelled on the Google screen.", "warn"); history.replaceState(null, "", "#settings"); }
+    await refreshStatus();
+    const g = state.gmail || {};
+    const h = state.health || {};
+    view.innerHTML = `
+      <div class="page-head"><div><p class="eyebrow">Settings</p><h1>Settings &amp; Gmail</h1><p>Connect the Gmail account RecallIQ sends from, verify it, and check service health.</p></div></div>
+      <div class="grid grid-2">
+        <section class="card">
+          <div class="card-head"><div><h2>Gmail sending</h2><p class="muted small" style="margin:0">Uses the Gmail API with Google OAuth 2.0 (permission: send email only).</p></div>
+            ${g.connected ? badge("sent", "Connected") : g.needsReconnect ? badge("failed", "Reconnect needed") : badge("cancelled", "Not connected")}</div>
+          ${!g.configured ? `<div class="notice error">The server has no Google OAuth credentials. Add <span class="mono">GOOGLE_CLIENT_ID</span> and <span class="mono">GOOGLE_CLIENT_SECRET</span> to <span class="mono">backend/.env</span> and restart the backend.</div>` : ""}
+          ${g.needsReconnect && g.lastError ? `<div class="notice error">${esc(g.lastError)}</div>` : ""}
+          <p>${g.email ? `Sending as <strong>${esc(g.email)}</strong>` : g.connected ? "Connected (account email unknown — reconnect to display it)." : "No Gmail account connected."}
+            ${g.connectedAt ? `<br><span class="small muted">Connected ${esc(dateTime(g.connectedAt))}${g.lastVerifiedAt ? ` · verified ${esc(dateTime(g.lastVerifiedAt))}` : ""}</span>` : ""}</p>
+          ${g.connected && !g.hasRefreshToken ? `<div class="notice warn">No refresh token stored, so access will stop when the current token expires. Disconnect and connect again.</div>` : ""}
+          <div class="actions">
+            <button class="btn ${g.connected ? "" : "btn-primary"}" id="connectGmail" ${g.configured ? "" : "disabled"}>${g.connected ? "Reconnect" : g.needsReconnect ? "Reconnect Gmail" : "Connect Gmail"}</button>
+            <button class="btn" id="verifyGmail" ${g.connected ? "" : "disabled"}>Verify connection</button>
+            <button class="btn btn-danger" id="disconnectGmail" ${g.connected || g.needsReconnect ? "" : "disabled"}>Disconnect</button>
+          </div>
+          <p class="small muted" style="margin-top:10px">OAuth redirect URI configured on the server: <span class="mono">${esc(g.redirectUri || "")}</span> — it must be listed exactly under “Authorized redirect URIs” in Google Cloud Console.</p>
+          <hr style="border:0;border-top:1px solid var(--line);margin:16px 0">
+          <h3>Send a test email</h3>
+          <form id="testForm" class="toolbar" novalidate>
+            <label class="sr-only" for="testEmailTo">Recipient</label>
+            <input type="email" id="testEmailTo" value="${esc(g.email || state.user.email)}" style="flex:1 1 220px" />
+            <button class="btn btn-dark" type="submit" ${g.connected ? "" : "disabled"}>Send test</button>
+          </form>
+          <div id="testOut">${g.lastTestEmail ? `<p class="small muted">Last test: ${g.lastTestEmail.ok ? `accepted by Gmail for ${esc(g.lastTestEmail.to)} (ID <span class="mono">${esc(g.lastTestEmail.messageId)}</span>)` : `failed for ${esc(g.lastTestEmail.to)}: ${esc(g.lastTestEmail.error)}`} · ${esc(dateTime(g.lastTestEmail.at))}</p>` : ""}</div>
+        </section>
+
+        <div>
+          <section class="card">
+            <h2>Profile</h2>
+            <form id="profileForm" style="display:grid;gap:12px">
+              <label class="field">Your name <small>used as the email signature</small><input type="text" name="name" maxlength="80" value="${esc(state.user.name)}" /></label>
+              <label class="field">Business name <small>sender display name and {{businessName}}</small><input type="text" name="businessName" maxlength="120" value="${esc(state.user.businessName || "")}" /></label>
+              <div><button class="btn btn-dark" type="submit">Save profile</button></div>
+            </form>
+          </section>
+          <section class="card">
+            <h2>Service health</h2>
+            <ul class="clean">
+              <li>Backend: ${h.ok ? badge("sent", "online") : badge("failed", "offline")} ${h.storage ? `· storage <strong>${esc(h.storage)}</strong>${h.storageDurable ? "" : ' <span class="small muted">(local JSON files — fine for development, not durable on most cloud hosts)</span>'}` : ""}</li>
+              <li>Gmail token encryption: ${h.tokenEncryption ? badge("sent", "on") : badge("skipped", "off — set TOKEN_ENCRYPTION_KEY")}</li>
+              <li>ML service: ${state.ml?.reachable ? `${badge("sent", "online")} · ${esc(state.ml.provenance)} model` : `${badge("failed", "offline")} <span class="small">${esc(state.ml?.error || "")}</span>`}</li>
+            </ul>
+          </section>
         </div>
-      `;
-    })
-    .join("");
+      </div>`;
 
-  table.innerHTML = `
-    <div class="campaign-head">
-      <span>Campaign</span>
-      <span>Audience</span>
-      <span>Channel</span>
-      <span>Status</span>
-      <span>Progress</span>
-    </div>
-    ${rows}
-  `;
-}
-
-function renderLifecycle(changedIds = [], changedMetric = "") {
-  const metricHost = document.querySelector("#lifecycleMetrics");
-  const table = document.querySelector("#lifecycleTable");
-  const metricOrder = ["Sent", "Delivered", "Opened", "Read", "Clicked", "Purchased"];
-
-  metricHost.innerHTML = metricOrder
-    .map(
-      (metric) => `
-        <article class="lifecycle-kpi ${metric === changedMetric ? "changed" : ""}">
-          <span>${metric}</span>
-          <strong>${lifecycleMetrics[metric]}</strong>
-        </article>
-      `,
-    )
-    .join("");
-
-  table.innerHTML = `
-    <div class="lifecycle-head">
-      <span>Customer</span>
-      <span>Channel</span>
-      <span>Campaign</span>
-      <span>Status</span>
-      <span>Timestamp</span>
-    </div>
-    ${lifecycleEvents
-      .map(
-        (event) => `
-          <div class="lifecycle-row ${changedIds.includes(event.id) ? "changed" : ""}">
-            <strong>${event.customer}</strong>
-            <span>${event.channel}</span>
-            <span>${event.campaign}</span>
-            <span class="status-badge ${statusClass(event.status)}">${event.status}</span>
-            <span>${event.timestamp}</span>
-          </div>
-        `,
-      )
-      .join("")}
-  `;
-
-  window.setTimeout(() => {
-    document.querySelectorAll(".lifecycle-kpi.changed, .lifecycle-row.changed").forEach((node) => {
-      node.classList.remove("changed");
+    $("#connectGmail").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try { const { url } = await api.post("/gmail/connect"); location.href = url; } catch (error) { toast(error.message, "error"); }
+    }, "Opening Google…"));
+    $("#verifyGmail").addEventListener("click", (e) => withBusy(e.currentTarget, async () => {
+      try { const r = await api.post("/gmail/verify"); toast(r.message); } catch (error) { toast(error.message, "error"); }
+      renderSettings(new URLSearchParams());
+    }, "Verifying…"));
+    $("#disconnectGmail").addEventListener("click", async () => {
+      if (!(await confirmDialog({ title: "Disconnect Gmail?", message: "<p>RecallIQ will revoke its access at Google and delete the stored token. Campaigns cannot send until you reconnect.</p>", confirmLabel: "Disconnect", danger: true }))) return;
+      try { await api.post("/gmail/disconnect"); toast("Gmail disconnected."); } catch (error) { toast(error.message, "error"); }
+      renderSettings(new URLSearchParams());
     });
-  }, 650);
-}
-
-function statusClass(status) {
-  return `status-${status.toLowerCase()}`;
-}
-
-function nowLabel() {
-  return new Date().toLocaleTimeString([], { hour: "2-digit", minute: "2-digit" });
-}
-
-function simulateLifecycle(targetStatus) {
-  const progression = {
-    Delivered: ["Sent", "Failed"],
-    Opened: ["Sent", "Delivered"],
-    Clicked: ["Delivered", "Opened", "Read"],
-    Purchased: ["Opened", "Read", "Clicked"],
-  };
-  const candidates = lifecycleEvents.filter((event) =>
-    progression[targetStatus].includes(event.status),
-  );
-  const pool = candidates.length ? candidates : lifecycleEvents;
-  const updateCount = Math.max(1, Math.ceil(pool.length * 0.4));
-  const shuffled = [...pool].sort(() => Math.random() - 0.5).slice(0, updateCount);
-  const changedIds = shuffled.map((event) => event.id);
-
-  lifecycleEvents = lifecycleEvents.map((event) =>
-    changedIds.includes(event.id)
-      ? { ...event, status: targetStatus, timestamp: `Today ${nowLabel()}` }
-      : event,
-  );
-
-  lifecycleMetrics[targetStatus] += changedIds.length;
-  if (targetStatus === "Delivered") lifecycleMetrics.Sent += Math.ceil(changedIds.length / 2);
-  if (targetStatus === "Opened") lifecycleMetrics.Read += Math.max(1, changedIds.length - 1);
-  if (targetStatus === "Purchased") lifecycleMetrics.Clicked += Math.max(1, changedIds.length);
-
-  renderLifecycle(changedIds, targetStatus);
-  updatePulse("Lifecycle updated", `${changedIds.length} communication events moved to ${targetStatus}.`);
-}
-
-function tickCampaigns() {
-  if (!campaigns.length) return;
-  tickCampaignsLocally();
-  renderCampaignTable();
-}
-
-function launchCampaign() {
-  const data = segmentData[activeSegmentKey()];
-  if (customers.length > 0 && data.audienceCount === 0) {
-    updatePulse("No audience found", "This segment has no consenting matching customers yet.");
-    return;
-  }
-
-  const route = document.querySelector("#routeSelect").value;
-  const sendWindow = document.querySelector("#windowSelect").value;
-  const budget = formatBudget(document.querySelector("#budgetRange").value);
-  const channel = route === "AI recommended" ? data.channel : route;
-  const audienceCount = data.audienceCount;
-
-  fields.draftStatus.textContent = "Queued";
-  updatePulse("Campaign launched", `${data.campaign} is scheduled for ${sendWindow} with ${budget} cap.`);
-
-  const launchButton = document.querySelector("#launchCampaign");
-  launchButton.disabled = true;
-  launchButton.textContent = "Launching...";
-
-  window.setTimeout(() => {
-    const result = launchCampaignLocally({
-      name: data.campaign,
-      segment: data.title,
-      channel,
-      message: data.message,
-      sendWindow,
-      budget,
-      audienceIds: data.customers.map((customer) => customer.id),
-      conversionRate: Number.parseFloat(data.conversions) / 100,
+    $("#testForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      withBusy(e.submitter, async () => {
+        try {
+          const r = await api.post("/gmail/test", { to: $("#testEmailTo").value });
+          $("#testOut").innerHTML = `<div class="notice ok">Gmail accepted the test email to <strong>${esc(r.to)}</strong>. Message ID <span class="mono">${esc(r.messageId)}</span>.<br>${esc(r.note)}</div>`;
+        } catch (error) { $("#testOut").innerHTML = errorBox(error); }
+        refreshStatus();
+      }, "Sending…");
     });
-
-    renderCampaignTable();
-    launchButton.disabled = false;
-    launchButton.textContent = "Launch";
-    fields.draftStatus.textContent = "Live monitoring";
-
-    const toast = document.querySelector("#toast");
-    toast.textContent = `${data.campaign} launched to ${audienceCount} customers through ${channel}. ${result.sendResult.message}`;
-    toast.classList.add("visible");
-    window.setTimeout(() => toast.classList.remove("visible"), 4200);
-  }, 350);
-}
-
-document.querySelectorAll(".customer-card").forEach((card) => {
-  card.addEventListener("click", () => renderSegment(card.dataset.segment));
-});
-
-document.querySelector("#rerunAgent").addEventListener("click", () => {
-  const keys = Object.keys(segmentData);
-  const nextIndex = (keys.indexOf(activeSegmentKey()) + 1) % keys.length;
-  renderSegment(keys[nextIndex]);
-});
-
-document.querySelector("#loadSampleData").addEventListener("click", () => {
-  document.querySelector("#csvInput").value = sampleCsv;
-});
-
-document.querySelector("#importCsv").addEventListener("click", () => {
-  importCsv();
-});
-
-function importCsv() {
-  const imported = parseCsv(document.querySelector("#csvInput").value);
-  customers = imported;
-  saveCustomers();
-  recalculate();
-  updatePulse("Customer data imported", `${customers.length} customers are now powering the agent.`);
-}
-
-document.querySelector("#exportCsv").addEventListener("click", async () => {
-  const csv = csvFromCustomers();
-  document.querySelector("#csvInput").value = csv;
-  try {
-    await navigator.clipboard.writeText(csv);
-    updatePulse("CSV copied", "The current customer table was copied to your clipboard.");
-  } catch {
-    updatePulse("CSV ready", "The current customer table is in the import box.");
-  }
-});
-
-document.querySelector("#clearCustomers").addEventListener("click", () => {
-  clearCustomers();
-});
-
-function clearCustomers() {
-  customers = [];
-  saveCustomers();
-  recalculate();
-  updatePulse("Customer data cleared", "The agent is back to demo mode until you import real data.");
-}
-
-document.querySelector("#customerForm").addEventListener("submit", (event) => {
-  addCustomer(event);
-});
-
-function addCustomer(event) {
-  event.preventDefault();
-  const formData = new FormData(event.currentTarget);
-  const customer = normalizeCustomer(Object.fromEntries(formData.entries()));
-  customer.consent = formData.get("consent") === "on";
-  customers.unshift(customer);
-  saveCustomers();
-  event.currentTarget.reset();
-  recalculate();
-  updatePulse("Customer added", `${customer.name} is now included in segment scoring.`);
-}
-
-document.querySelector("#launchCampaign").addEventListener("click", launchCampaign);
-
-document.querySelector("#budgetRange").addEventListener("input", (event) => {
-  fields.budget.textContent = formatBudget(event.target.value);
-});
-
-document.querySelector("#audienceSearch").addEventListener("input", () => {
-  const visibleCards = Array.from(document.querySelectorAll(".customer-card")).filter((card) => {
-    const match = matchesAudienceSearch(card);
-    card.hidden = !match;
-    return match;
-  });
-  if (visibleCards.length && document.querySelector(".customer-card.active")?.hidden) {
-    renderSegment(visibleCards[0].dataset.segment);
-  }
-});
-
-document.querySelector("#goalSelect").addEventListener("change", (event) => {
-  updatePulse("Goal updated", `The agent is optimizing for ${event.target.value.toLowerCase()}.`);
-});
-
-document.querySelector("#routeSelect").addEventListener("change", (event) => {
-  updatePulse("Route override saved", `${event.target.value} will be used for the next launch.`);
-});
-
-document.querySelector("#windowSelect").addEventListener("change", (event) => {
-  updatePulse("Send window locked", `Next campaign will send at ${event.target.value}.`);
-});
-
-document.querySelector("#clearCampaigns").addEventListener("click", () => {
-  clearCampaigns();
-});
-
-function clearCampaigns() {
-  campaigns = [];
-  saveCampaigns();
-  renderCampaignTable();
-  updatePulse("Queue cleared", "The campaign operations table is ready for a fresh run.");
-}
-
-document.querySelectorAll("[data-simulate-status]").forEach((button) => {
-  button.addEventListener("click", () => simulateLifecycle(button.dataset.simulateStatus));
-});
-
-function openModal(modalId) {
-  const backdrop = document.querySelector("#modalBackdrop");
-  const modal = document.querySelector(`#${modalId}`);
-  backdrop.hidden = false;
-  modal.hidden = false;
-  requestAnimationFrame(() => {
-    backdrop.classList.add("open");
-    modal.classList.add("open");
-  });
-}
-
-function closeModals() {
-  const backdrop = document.querySelector("#modalBackdrop");
-  const modals = document.querySelectorAll(".modal-panel");
-  backdrop.classList.remove("open");
-  modals.forEach((modal) => modal.classList.remove("open"));
-  window.setTimeout(() => {
-    backdrop.hidden = true;
-    modals.forEach((modal) => {
-      modal.hidden = true;
+    $("#profileForm").addEventListener("submit", (e) => {
+      e.preventDefault();
+      withBusy(e.submitter, async () => {
+        try {
+          const { user } = await api.patch("/auth/me", Object.fromEntries(new FormData(e.target).entries()));
+          state.user = user;
+          session.set({ ...session.get(), user });
+          $("#userName").textContent = user.name;
+          toast("Profile saved.");
+        } catch (error) { toast(error.message, "error"); }
+      }, "Saving…");
     });
-  }, 220);
-}
-
-document.querySelector("#viewReasoning").addEventListener("click", () => openModal("reasoningModal"));
-document.querySelector("#viewForecast").addEventListener("click", () => openModal("forecastModal"));
-document.querySelector("#modalBackdrop").addEventListener("click", closeModals);
-document.addEventListener("click", (event) => {
-  const openModal = document.querySelector(".modal-panel.open");
-  if (!openModal) return;
-  const clickedInsideModal = event.target.closest?.(".modal-panel");
-  const clickedModalButton = event.target.closest?.("#viewReasoning, #viewForecast");
-  if (!clickedInsideModal && !clickedModalButton) closeModals();
-});
-document.querySelectorAll("[data-close-modal]").forEach((button) => {
-  button.addEventListener("click", closeModals);
-});
-document.addEventListener("keydown", (event) => {
-  if (event.key === "Escape") closeModals();
-});
-
-function initializeApp() {
-  const hasStoredCustomers = localStorage.getItem(customerStorageKey) !== null;
-  const hasStoredCampaigns = localStorage.getItem(campaignStorageKey) !== null;
-
-  if (hasStoredCustomers) {
-    customers = readJson(customerStorageKey, []);
-  } else {
-    customers = parseCsv(sampleCsv);
-    saveCustomers();
   }
 
-  if (hasStoredCampaigns) {
-    campaigns = readJson(campaignStorageKey, []);
-  } else {
-    campaigns = [];
-    saveCampaigns();
-  }
-
-  updatePulse(
-    "Demo ready",
-    `${customers.length} customers loaded from browser storage.`,
-  );
-
-  recalculate();
-  renderCampaignTable();
-  renderLifecycle();
-  window.setInterval(tickCampaigns, 4500);
-}
-
-initializeApp();
+  // ================================================================ boot
+  (async function boot() {
+    try {
+      const { user } = await api.get("/auth/me");
+      state.user = user;
+      session.set({ ...session.get(), user });
+      $("#userName").textContent = user.name;
+      $("#userEmail").textContent = user.email;
+    } catch (error) {
+      if (error.status !== 401) view.innerHTML = `<div class="page-head"><h1>Cannot reach RecallIQ</h1></div>${errorBox(error)}<p><button class="btn" onclick="location.reload()">Retry</button></p>`;
+      return;
+    }
+    await refreshStatus();
+    render();
+    setInterval(refreshStatus, 60_000);
+  })();
+})();
